@@ -1141,6 +1141,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
 
         def save_video(self, env_idx, video_path, tag):
             writers = self.video_writers.pop(env_idx, {})
+            frame_counts = {}
             # Signal EOF for every camera before waiting for any one encoder.
             # This lets the independent ffmpeg workers drain concurrently.
             for writer in writers.values():
@@ -1164,6 +1165,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                     except Exception:
                         pass
                     continue
+                frame_counts[cam_key] = writer.n_frames
                 print(
                     format_video_saved_message(
                         final_path,
@@ -1173,6 +1175,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                         writer.fps,
                     )
                 )
+            save_json(frame_counts, Path(video_path).with_suffix(".recordings.json"))
 
         def have_empty(self, env_idx_list=None):
             if env_idx_list is None:
