@@ -10,13 +10,27 @@ from types import ModuleType
 import unittest
 from unittest.mock import patch
 
+import numpy as np
+
 from env.global_configs import ASSETS_PATH
+from env.scene_manager.objects.garment_mesh import weld_surface_vertices
 from utils.path import resolve_path
 
 
 def test_published_layout_resolves_its_garment_material():
     material = "Material/Garment/test/Fabric045_1K_JPG.usd"
     assert resolve_path(f"$Luminis_ASSETS/{material}") == str(Path(ASSETS_PATH) / material)
+
+
+def test_welded_garment_retains_original_render_vertex_positions():
+    points = np.array([[0, 1, 0], [0, 0, 0], [1, 0, 0], [0, 0, 0], [1, 1, 0]], dtype=np.float32)
+    faces = np.array([[0, 1, 2], [0, 3, 4]])
+
+    solver_points, solver_faces, render_to_simulation = weld_surface_vertices(points, faces)
+
+    np.testing.assert_array_equal(solver_points, points[[0, 1, 2, 4]])
+    np.testing.assert_array_equal(solver_faces, [[0, 1, 2], [0, 1, 3]])
+    np.testing.assert_array_equal(solver_points[render_to_simulation], points)
 
 
 def _module(name: str, **attributes) -> ModuleType:

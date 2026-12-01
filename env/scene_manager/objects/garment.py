@@ -11,9 +11,10 @@ from isaaclab_physx.sim.schemas import (
 from isaaclab_physx.sim.spawners.materials import PhysxSurfaceDeformableBodyMaterialCfg
 import numpy as np
 from omegaconf import DictConfig
-from pxr import Usd, UsdGeom
+from pxr import Usd, UsdGeom, Vt
 import torch
 
+from env.scene_manager.objects.garment_mesh import weld_surface_vertices
 from env.scene_manager.objects.sim_api import (
     add_reference_to_stage,
     bind_visual_material,
@@ -94,6 +95,7 @@ class GarmentObject:
         self.landmark_indices = np.arange(len(self.render_points_local), dtype=np.int32)
 
         self._author_surface_deformable()
+        self._prepare_simulation_mesh()
         sim_utils.standardize_xform_ops(
             self.prim,
             translation=tuple(float(value) for value in self.default_pos),
@@ -171,6 +173,28 @@ class GarmentObject:
         )
         self.simulation_mesh_path = f"{self.usd_prim_path}/sim_mesh"
 
+    def _prepare_simulation_mesh(self):
+        mesh = UsdGeom.Mesh.Get(self.stage, self.simulation_mesh_path)
+        face_counts = np.asarray(mesh.GetFaceVertexCountsAttr().Get())
+        if not len(face_counts) or not np.all(face_counts == 3):
+            raise ValueError(f"Garment simulation mesh '{self.simulation_mesh_path}' must contain triangles")
+        points = np.asarray(mesh.GetPointsAttr().Get(), dtype=np.float32)
+        triangles = np.asarray(mesh.GetFaceVertexIndicesAttr().Get()).reshape(-1, 3)
+        simulation_points, simulation_triangles, render_to_simulation = weld_surface_vertices(points, triangles)
+        self._simulation_points_local = simulation_points
+        self._render_to_simulation = render_to_simulation
+
+        if len(simulation_points) != len(points):
+            # The solver requires a welded surface. Keep the referenced render
+            # mesh and its bind pose intact so landmark indices stay valid.
+            points_array = Vt.Vec3fArray.FromNumpy(simulation_points)
+            faces = simulation_triangles.astype(np.int32)
+            mesh.GetPointsAttr().Set(points_array)
+            mesh.GetFaceVertexIndicesAttr().Set(Vt.IntArray.FromNumpy(faces.ravel()))
+            prim = mesh.GetPrim()
+            prim.GetAttribute("omniphysics:restShapePoints").Set(points_array)
+            prim.GetAttribute("omniphysics:restTriVtxIndices").Set(Vt.Vec3iArray.FromNumpy(faces))
+
     def _apply_visuals(self):
         if self._current_color is not None:
             material_path = unique_prim_path(f"{self.usd_prim_path}/Looks/color_material")
@@ -197,16 +221,16 @@ class GarmentObject:
             )
         simulation = self._deformable.data.nodal_pos_w.torch
         count = int(simulation.shape[1])
-        if count != len(self.render_points_local):
+        if count != len(self._simulation_points_local):
             raise RuntimeError(
-                f"Garment '{self.usd_prim_path}' simulation mesh has {count} nodes but its render mesh has "
-                f"{len(self.render_points_local)} landmarks. Native surface spawning must preserve vertex order."
+                f"Garment '{self.usd_prim_path}' has {count} PhysX nodes, "
+                f"expected {len(self._simulation_points_local)} simulation vertices."
             )
         self._initial_nodal_positions = self._nodes_for_pose(self.default_pos, self.default_ori, self.init_scale)
         self.reset()
 
     def _nodes_for_pose(self, position, orientation, scale) -> np.ndarray:
-        points = self.render_points_local * np.asarray(scale, dtype=np.float32)
+        points = self._simulation_points_local * np.asarray(scale, dtype=np.float32)
         points = points @ _quat_wxyz_to_matrix(orientation).T
         world_position = np.asarray(position, dtype=np.float32) + self.env_origin
         return (points + world_position).astype(np.float32)[None, :, :]
@@ -229,16 +253,18 @@ class GarmentObject:
         self._initial_nodal_positions = self._nodes_for_pose(far, self.default_ori, self.init_scale)
         self.reset()
 
-    def sample_mesh_vertices(self):
+    def _render_points_world(self):
         simulation = self._deformable.data.nodal_pos_w.torch
-        points_world = to_numpy(simulation)[0].astype(np.float32)
+        return to_numpy(simulation)[0, self._render_to_simulation].astype(np.float32)
+
+    def sample_mesh_vertices(self):
+        points_world = self._render_points_world()
         position = points_world.mean(axis=0)
         orientation = np.asarray(self.default_ori, dtype=np.float32)
         return points_world, self.render_points_local.copy(), position, orientation
 
     def get_world_pose(self):
-        simulation = self._deformable.data.nodal_pos_w.torch
-        return to_numpy(simulation)[0].mean(axis=0), np.asarray(self.default_ori, dtype=np.float32)
+        return self._render_points_world().mean(axis=0), np.asarray(self.default_ori, dtype=np.float32)
 
     def get_state(self, is_relative: bool = False) -> dict[str, torch.Tensor]:
         position, orientation = self.get_world_pose()
