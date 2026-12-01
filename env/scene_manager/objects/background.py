@@ -1,7 +1,8 @@
 import carb
-from isaacsim.core.utils.stage import get_current_stage
 from omegaconf import DictConfig, OmegaConf
 from pxr import Sdf, UsdLux
+
+from env.scene_manager.objects.sim_api import get_current_stage
 
 
 class Background:

@@ -1,14 +1,12 @@
 from collections.abc import Callable
 
-from isaaclab.envs.direct_rl_env import DirectRLEnv
+from isaaclab.envs import DirectRLEnv
 
 
 class CustomDirectRLEnv(DirectRLEnv):
     post_physics_step_callback: Callable[[], None] | None = None
 
     def sim_step(self, render: bool = True):
-        is_rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
-
         for _ in range(self.cfg.decimation):
             self._sim_step_counter += 1
             self.scene.write_data_to_sim()
@@ -16,7 +14,7 @@ class CustomDirectRLEnv(DirectRLEnv):
             if (
                 self.cfg.sim.render_interval > 0
                 and self._sim_step_counter % self.cfg.sim.render_interval == 0
-                and is_rendering
+                and self.sim.can_render_rgb_array()
                 and render
             ):
                 self.sim.render()

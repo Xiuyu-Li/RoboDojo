@@ -1,9 +1,18 @@
 import math
 
-import isaacsim.core.utils.stage as stage_utils
+from isaacsim.core.experimental.prims import XformPrim
+import isaacsim.core.experimental.utils.stage as stage_utils
 import omni.kit.commands
-from omni.physx.scripts import physicsUtils
 from pxr import Gf, UsdGeom
+
+
+def _set_transform(prim_path, position, scale):
+    XformPrim(
+        prim_path,
+        translations=[list(position)],
+        scales=[list(scale)],
+        reset_xform_op_properties=True,
+    )
 
 
 class CubeMesh:
@@ -28,11 +37,8 @@ class CubeMesh:
             v_patches=resolution,
             w_patches=resolution,
         )
-        skin_mesh = stage_utils.get_current_stage().GetPrimAtPath(prim_path)
-        physicsUtils.setup_transform_as_scale_orient_translate(skin_mesh)
-        physicsUtils.set_or_add_translate_op(skin_mesh, position)
         # The created cube is 1x1x1, so we apply the scale directly.
-        physicsUtils.set_or_add_scale_op(skin_mesh, scale)
+        _set_transform(prim_path, position, scale)
 
 
 class PlaneMesh:
@@ -54,13 +60,10 @@ class PlaneMesh:
             u_patches=dimx,
             v_patches=dimy,
         )
-        plane_mesh = stage_utils.get_current_stage().GetPrimAtPath(prim_path)
-        physicsUtils.setup_transform_as_scale_orient_translate(plane_mesh)
-        physicsUtils.set_or_add_translate_op(plane_mesh, position)
         # Scale the 1x1 plane to the desired final dimensions
         # Note: The original scale was a bit ambiguous. This logic scales it to dimx * scale, dimy * scale
         final_scale = Gf.Vec3f(dimx * scale, dimy * scale, 1.0)
-        physicsUtils.set_or_add_scale_op(plane_mesh, final_scale)
+        _set_transform(prim_path, position, final_scale)
 
 
 class ConeMesh:
@@ -83,14 +86,11 @@ class ConeMesh:
             prim_path=prim_path,
             u_patches=resolution,
         )
-        skin_mesh = stage_utils.get_current_stage().GetPrimAtPath(prim_path)
-        physicsUtils.setup_transform_as_scale_orient_translate(skin_mesh)
-        physicsUtils.set_or_add_translate_op(skin_mesh, position)
         # Scale the unit cone to the desired dimensions
         # Unit cone radius is 0.5, so scale factor is radius / 0.5 = radius * 2
         # Unit cone height is 1, so scale factor is height / 1.0
         final_scale = Gf.Vec3f(radius * 2.0, radius * 2.0, height)
-        physicsUtils.set_or_add_scale_op(skin_mesh, final_scale)
+        _set_transform(prim_path, position, final_scale)
 
 
 class DiskMesh:
@@ -112,12 +112,9 @@ class DiskMesh:
             prim_path=prim_path,
             u_patches=resolution,
         )
-        skin_mesh = stage_utils.get_current_stage().GetPrimAtPath(prim_path)
-        physicsUtils.setup_transform_as_scale_orient_translate(skin_mesh)
-        physicsUtils.set_or_add_translate_op(skin_mesh, position)
         # Scale the unit disk to the desired radius
         final_scale = Gf.Vec3f(radius * 2.0, radius * 2.0, 1.0)
-        physicsUtils.set_or_add_scale_op(skin_mesh, final_scale)
+        _set_transform(prim_path, position, final_scale)
 
 
 class CylinderMesh:
@@ -140,12 +137,9 @@ class CylinderMesh:
             prim_path=prim_path,
             u_patches=resolution,
         )
-        skin_mesh = stage_utils.get_current_stage().GetPrimAtPath(prim_path)
-        physicsUtils.setup_transform_as_scale_orient_translate(skin_mesh)
-        physicsUtils.set_or_add_translate_op(skin_mesh, position)
         # Scale the unit cylinder to the desired dimensions
         final_scale = Gf.Vec3f(radius * 2.0, radius * 2.0, height)
-        physicsUtils.set_or_add_scale_op(skin_mesh, final_scale)
+        _set_transform(prim_path, position, final_scale)
 
 
 class SphereMesh:
@@ -168,12 +162,9 @@ class SphereMesh:
             u_patches=resolution * 3,
             v_patches=resolution * 2,
         )
-        skin_mesh = stage_utils.get_current_stage().GetPrimAtPath(prim_path)
-        physicsUtils.setup_transform_as_scale_orient_translate(skin_mesh)
-        physicsUtils.set_or_add_translate_op(skin_mesh, position)
         # Scale the unit sphere to the desired radius
         final_scale = Gf.Vec3f(radius * 2.0, radius * 2.0, radius * 2.0)
-        physicsUtils.set_or_add_scale_op(skin_mesh, final_scale)
+        _set_transform(prim_path, position, final_scale)
 
 
 class TorusMesh:
@@ -198,13 +189,10 @@ class TorusMesh:
             u_patches=resolution * 4,
             v_patches=resolution * 2,
         )
-        skin_mesh = stage_utils.get_current_stage().GetPrimAtPath(prim_path)
-        physicsUtils.setup_transform_as_scale_orient_translate(skin_mesh)
-        physicsUtils.set_or_add_translate_op(skin_mesh, position)
         # We perform a uniform scale based on the major_radius.
         # The ratio of minor to major radius is fixed by the command's default shape.
         final_scale = Gf.Vec3f(major_radius, major_radius, major_radius)
-        physicsUtils.set_or_add_scale_op(skin_mesh, final_scale)
+        _set_transform(prim_path, position, final_scale)
 
 
 class CapsuleMesh:
@@ -224,8 +212,8 @@ class CapsuleMesh:
     ):
         if position is None:
             position = Gf.Vec3f(0.0, 0.0, 2.0)
-        current_stage = stage_utils.get_current_stage()
-        skin_mesh = stage_utils.get_current_stage().GetPrimAtPath(prim_path)
+        current_stage = stage_utils.get_current_stage(backend="usd")
+        skin_mesh = current_stage.GetPrimAtPath(prim_path)
         if not skin_mesh.GetPath():
             skin_mesh = UsdGeom.Mesh.Define(current_stage, prim_path)
 
@@ -235,8 +223,7 @@ class CapsuleMesh:
         skin_mesh.GetFaceVertexIndicesAttr().Set(tri_indices)
         skin_mesh.GetFaceVertexCountsAttr().Set([3] * (len(tri_indices) // 3))
 
-        physicsUtils.setup_transform_as_scale_orient_translate(skin_mesh)
-        physicsUtils.set_or_add_translate_op(skin_mesh, position)
+        _set_transform(prim_path, position, (1.0, 1.0, 1.0))
 
     @staticmethod
     def _create_triangle_mesh(height: float, radius: float, resolution: int):

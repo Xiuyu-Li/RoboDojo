@@ -1,10 +1,10 @@
 import random
 
-from isaacsim.core.prims import SingleXFormPrim
-from isaacsim.core.utils.stage import get_current_stage
+from isaacsim.core.experimental.prims import XformPrim
 from omegaconf import DictConfig
 from pxr import Gf, UsdLux
 
+from env.scene_manager.objects.sim_api import as_batch, get_current_stage
 from utils.rotations import euler_to_quat
 
 
@@ -51,8 +51,7 @@ class Light:
         else:
             raise NotImplementedError(f"Light type '{self.light_type}' is not supported.")
 
-        # Wrap the created prim with SingleXFormPrim for easier transform manipulation
-        self.xform_prim = SingleXFormPrim(self.prim_path)
+        self.xform_prim = XformPrim(self.prim_path)
 
         return self.light_prim
 
@@ -84,7 +83,7 @@ class Light:
         ]
         quat_wxyz = euler_to_quat(euler_ori)
         # Use set_local_pose with 'translation' to respect the parent environment's transform
-        self.xform_prim.set_local_pose(translation=pos, orientation=quat_wxyz)
+        self.xform_prim.set_local_poses(translations=as_batch(pos), orientations=as_batch(quat_wxyz))
 
         # 2. Randomize Color and Color Temperature, allowing them to coexist
 

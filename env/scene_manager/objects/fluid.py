@@ -1,17 +1,24 @@
 import os
 
 import carb
-from isaacsim.core.utils.prims import delete_prim, is_prim_path_valid
-from isaacsim.core.utils.stage import add_reference_to_stage, get_current_stage
-from isaacsim.core.utils.string import find_unique_string_name
-from isaacsim.replicator.behavior.utils.scene_utils import create_mdl_material
+from isaacsim.core.experimental.prims import XformPrim
 import numpy as np
 from omegaconf import DictConfig, ListConfig
-import omni.kit.commands
-from omni.physx.scripts import particleUtils, physicsUtils
+from omni.physx.scripts import particleUtils
 from pxr import Gf, PhysxSchema, Sdf, UsdGeom, Vt
 from scipy.spatial import Delaunay
 import torch
+
+from env.scene_manager.objects.sim_api import (
+    add_reference_to_stage,
+    as_batch,
+    bind_visual_material,
+    create_mdl_material,
+    delete_prim,
+    get_current_stage,
+    is_prim_path_valid,
+    unique_prim_path,
+)
 
 
 class FluidObject:
@@ -69,7 +76,7 @@ class FluidObject:
         self.init_ori = default_ori
         self.init_scale = scale
 
-        add_reference_to_stage(usd_path=usd_path, prim_path=prim_path)
+        add_reference_to_stage(usd_path, prim_path)
 
         # --- 4. Particle System Setup ---
         inst_particle_system_cfg = self.physics_cfg.get("particle_system", {})
@@ -118,7 +125,7 @@ class FluidObject:
             )
             if isinstance(
                 self.instance_config.get("visual", {}).get("scale", [1.0, 1.0, 1.0]),
-                (list, tuple, np.ndarray, ListConfig),
+                list | tuple | np.ndarray | ListConfig,
             )
             else np.array([1.0, 1.0, 1.0], dtype=np.float32)
         )
@@ -164,18 +171,12 @@ class FluidObject:
         init_scale_array = np.array(self.init_scale, dtype=np.float32)
         combined_scale = init_scale_array * self.visual_scale
 
-        physicsUtils.set_or_add_scale_orient_translate(
-            self.point_instancer,
-            translate=Gf.Vec3f([float(v) for v in self.init_pos]),
-            orient=Gf.Quatf(
-                float(self.init_ori[0]),
-                Gf.Vec3f(
-                    float(self.init_ori[1]),
-                    float(self.init_ori[2]),
-                    float(self.init_ori[3]),
-                ),
-            ),
-            scale=Gf.Vec3f([float(v) for v in combined_scale]),
+        self._instancer_transform = XformPrim(
+            str(self.particle_point_instancer_path),
+            translations=as_batch(self.init_pos),
+            orientations=as_batch(self.init_ori),
+            scales=as_batch(combined_scale),
+            reset_xform_op_properties=True,
         )
 
         proto_path = self.particle_point_instancer_path.AppendChild("particlePrototype0")
@@ -206,10 +207,7 @@ class FluidObject:
         if is_prim_path_valid(f"{looks_path}/material"):  # Check specific material path
             delete_prim(f"{looks_path}/material")
 
-        unique_material_name = find_unique_string_name(
-            initial_name=f"{looks_path}/material",
-            is_unique_fn=lambda x: not is_prim_path_valid(x),
-        )
+        unique_material_name = unique_prim_path(f"{looks_path}/material")
         color_material_path = unique_material_name
         create_mdl_material(material_url, material_name, color_material_path)
 
@@ -234,21 +232,13 @@ class FluidObject:
             cfl_coefficient=inst_particle_material_cfg.get("cfl_coefficient"),
         )
 
-        omni.kit.commands.execute(
-            "BindMaterialCommand",
-            prim_path=self.particle_system_path,
-            material_path=color_material_path,
-        )
+        bind_visual_material(self.particle_system_path, color_material_path)
         particle_system_prim = self.stage.GetPrimAtPath(self.particle_system_path)
         if particle_system_prim and particle_system_prim.IsValid():
             particle_system_prim.CreateAttribute("primvars:doNotCastShadows", Sdf.ValueTypeNames.Bool).Set(True)
 
         if hasattr(self, "particle_prototype_path") and is_prim_path_valid(self.particle_prototype_path):
-            omni.kit.commands.execute(
-                "BindMaterialCommand",
-                prim_path=self.particle_prototype_path,
-                material_path=color_material_path,
-            )
+            bind_visual_material(str(self.particle_prototype_path), color_material_path)
 
     def initialize(self):
         self.init_position, _, _ = self.get_particle_positions()

@@ -3,8 +3,7 @@ from copy import deepcopy
 import os
 from typing import Any, Dict, List
 
-from isaacsim.core.utils.prims import delete_prim, is_prim_path_valid
-from isaacsim.core.utils.stage import get_current_stage
+import isaaclab.sim as sim_utils
 from omegaconf import DictConfig
 from pxr import Gf
 import torch
@@ -23,6 +22,7 @@ from env.scene_manager.objects.light import Light
 from env.scene_manager.objects.primitives import PRIMITIVE_MAP
 from env.scene_manager.objects.rigid import RigidObject
 from env.scene_manager.objects.room import Room
+from env.scene_manager.objects.sim_api import delete_prim, get_current_stage, is_prim_path_valid
 from env.scene_manager.objects.table import Table
 from env.seeding import seed_everywhere
 from utils.path import *
@@ -157,17 +157,11 @@ class SceneManager:
 
         for env_idx in range(self.num_envs):
             self._set_env_seed(env_idx)
-            if self.device.type == "cuda":
-                # Create dynamic and articulation objects for CUDA
-                self.spawn_scene_objects(
-                    env_id=env_idx,
-                    exclude_types=list(set(self.spawnable_object_types) - {"rigid", "articulation"}),
-                )
-            else:
-                self.spawn_scene_objects(
-                    env_id=env_idx,
-                    exclude_types=list(set(self.spawnable_object_types) - {"articulation"}),
-                )
+            # Author every physics object before the first sim.reset(). In
+            # particular, native surface deformables must be cooked and
+            # registered before their tensor views are initialized.
+            exclude_types = ["fluid"] if self.device.type == "cuda" else []
+            self.spawn_scene_objects(env_id=env_idx, exclude_types=exclude_types)
 
         self.setup_scene = True
 
@@ -178,10 +172,11 @@ class SceneManager:
         """
         initialized = set()
         for env_id in range(self.num_envs):
-            # Initialize rigid and articulation objects
             for obj_dict in [
                 self._rigid_and_dynamic_objects[env_id],
                 self._articulation_objects[env_id],
+                self._garment_objects[env_id],
+                self._fluid_objects[env_id],
             ]:
                 for obj in obj_dict.values():
                     obj.initialize()
@@ -226,6 +221,13 @@ class SceneManager:
             env_id = int(env_id)
             self._set_env_seed(env_id)
             self.reload_env_scene(env_id)
+
+        if self.pending_initialization:
+            with sim_utils.use_stage(self.sim.sim.stage):
+                # Let PhysX process the authored bodies before binding tensor views.
+                self.sim.sim.step(render=False)
+                if any(isinstance(obj, GarmentObject) for obj in self.pending_initialization):
+                    self.sim.sim.reset()
 
         for obj in self.pending_initialization:
             obj.initialize()
@@ -303,7 +305,7 @@ class SceneManager:
         CUDA rigid and dynamic objects persist as well as articulations.
         """
         if self.device.type == "cuda":
-            return ("rigid", "dynamic", "articulation")
+            return ("rigid", "dynamic", "articulation", "garment")
         return ("articulation",)
 
     def _registry_for_type(self, obj_type: str):
@@ -311,6 +313,8 @@ class SceneManager:
             return self._rigid_and_dynamic_objects
         if obj_type == "articulation":
             return self._articulation_objects
+        if obj_type == "garment":
+            return self._garment_objects
         if obj_type == "geometry":
             return self._geometry_objects
         return None
@@ -470,15 +474,6 @@ class SceneManager:
         """
         # Get object type first to check if it should be disabled
         obj_type = inst_cfg.get("physics", {}).get("type", "rigid")
-        # Check if garment is disabled due to cpu+use_fabric combination
-        # Do this BEFORE creating any primitive shapes to avoid creating orphaned primitives
-        if self.device.type == "cpu" and self.use_fabric:
-            if obj_type in ["garment", "articulation"]:
-                print(
-                    f"Warning: {obj_type.capitalize()} objects are disabled when device='cpu' and use_fabric=True. "
-                    f"Skipping object creation at '{prim_path}'."
-                )
-                return None
         if self.device.type.startswith("cuda"):
             if obj_type in ["fluid"]:
                 print(
@@ -816,6 +811,7 @@ class SceneManager:
         type_mapping = {
             "rigid": self._rigid_and_dynamic_objects,
             "articulation": self._articulation_objects,
+            "garment": self._garment_objects,
             "geometry": self._geometry_objects,
         }
         if obj_types is None:

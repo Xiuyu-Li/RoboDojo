@@ -2,18 +2,16 @@ from collections.abc import Sequence, Sequence as SequenceABC
 from typing import Any
 
 import gymnasium as gym
-from isaaclab.envs import DirectRLEnvCfg
 from isaaclab.scene import InteractiveSceneCfg
-from isaaclab_tasks.utils import parse_env_cfg  # this need dynamic import
-from isaacsim.core.utils.stage import get_current_stage
+from isaaclab_physx.renderers.isaac_rtx_renderer_cfg import IsaacRtxRendererGlobalSettingsCfg
+from isaaclab_physx.renderers.isaac_rtx_renderer_utils import apply_isaac_rtx_global_settings
 from omegaconf import DictConfig, OmegaConf
-from omni.physx import acquire_physx_interface
 
-from env.environment.isaac.isaac_rl_env import IsaacRLEnv
+from env.environment.isaac.isaac_rl_env import IsaacRLEnv, IsaacRLEnvCfg
 from env.seeding import seed_everywhere
 
-DEFAULT_SIM_DEVICE = "cpu"
-DEFAULT_USE_FABRIC = False
+DEFAULT_SIM_DEVICE = "cuda:0"
+DEFAULT_USE_FABRIC = True
 
 DEFAULT_PHYSX_CONFIG = {
     "solver_type": 1,
@@ -52,16 +50,12 @@ DEFAULT_RENDER_CONFIG = {
     "samples_per_pixel": None,
     "enable_shadows": None,
     "enable_ambient_occlusion": None,
-    "rendering_mode": "quality",
     "carb_settings": None,
 }
 
 DEFAULT_FREQUENCY_SETTINGS = {
     "/app/runLoops/main/rateLimitFrequency": 125,
 }
-
-_RENDER_KEYS = tuple(k for k in DEFAULT_RENDER_CONFIG if k != "carb_settings")
-
 
 def _resolve_sim_section(defaults, overrides):
     merged = dict(defaults)
@@ -76,18 +70,6 @@ def _resolve_sim_section(defaults, overrides):
 def _apply_physx_settings(physx_cfg, config):
     for key, value in config.items():
         setattr(physx_cfg, key, value)
-
-
-def _apply_render_settings(render_cfg, render_config, frequency_settings):
-    for key in _RENDER_KEYS:
-        setattr(render_cfg, key, render_config[key])
-
-    carb_settings = render_config.get("carb_settings") or {}
-    if isinstance(carb_settings, DictConfig):
-        carb_settings = OmegaConf.to_container(carb_settings, resolve=True)
-    carb_settings = dict(carb_settings)
-    carb_settings.update(frequency_settings)
-    render_cfg.carb_settings = carb_settings
 
 
 class BaseEnv(gym.Env):
@@ -105,10 +87,7 @@ class BaseEnv(gym.Env):
         self._global_seed: int | None = None
         self.env_seeds: list[int] | None = None
         self._configure_seed_config(self.config.seed)
-        if self.device != DEFAULT_SIM_DEVICE and not self.use_fabric:
-            self.use_fabric = True
         self.sim = None
-        self.stage = get_current_stage()
         self.interactiveSceneCfg = kwargs.get("interactiveSceneCfg", None)
 
     def launch_sim(self, config):
@@ -118,9 +97,10 @@ class BaseEnv(gym.Env):
         Args:
             config (DictConfig): The configuration for the environment. This comes from hydra yaml.
         """
-        self.sim_cfg: DirectRLEnvCfg = parse_env_cfg("IsaacRLEnv-V0", device=self.device, use_fabric=self.use_fabric)
-
+        self.sim_cfg = IsaacRLEnvCfg()
         self.sim_cfg.decimation = config.decimation
+        self.sim_cfg.sim.device = self.device
+        self.sim_cfg.sim.use_fabric = self.use_fabric
         self.sim_cfg.sim.dt = config.get("dt", 1 / 60)
         self.sim_cfg.sim.render_interval = config.get("render_interval", 1)
         self.sim_cfg.seed = self._global_seed if self._global_seed is not None else config.seed
@@ -135,22 +115,15 @@ class BaseEnv(gym.Env):
 
         self.setup_sim_cfg(config)
 
-        import traceback
-
-        try:
-            self.sim: IsaacRLEnv = gym.make(
-                "IsaacRLEnv-V0",
-                cfg=self.sim_cfg,
-                render_mode="rgb_array",
-                func={
-                    "_setup_scene": self._setup_scene,
-                    "_reset_idx": self._reset_idx,
-                    "_post_setup_scene": self._post_setup_scene,
-                },
-            )
-        except Exception:
-            traceback.print_exc()
-            raise
+        self.sim = IsaacRLEnv(
+            cfg=self.sim_cfg,
+            render_mode="rgb_array",
+            func={
+                "_setup_scene": self._setup_scene,
+                "_reset_idx": self._reset_idx,
+                "_post_setup_scene": self._post_setup_scene,
+            },
+        )
         self.env_spacing = config.scene.env_spacing
         self.sim.env_spacing = self.env_spacing
         self.env_origins = self.sim.scene.env_origins
@@ -178,8 +151,9 @@ class BaseEnv(gym.Env):
             self.config.get("frequency_settings"),
         )
 
-        _apply_render_settings(self.sim_cfg.sim.render, render_config, frequency_settings)
-        _apply_physx_settings(self.sim_cfg.sim.physx, physx_config)
+        render_config["carb_settings"] = {**(render_config["carb_settings"] or {}), **frequency_settings}
+        apply_isaac_rtx_global_settings(IsaacRtxRendererGlobalSettingsCfg(**render_config))
+        _apply_physx_settings(self.sim_cfg.sim.physics, physx_config)
 
     def sim_step(self, render: bool = True):
         """
@@ -187,51 +161,10 @@ class BaseEnv(gym.Env):
         """
         self.sim.sim_step(render=render)
 
-    def setup_physics(self, sim: IsaacRLEnv):
-        """
-        Setup the physics for the simulation.
-        This function will be called after simulation context is created
-        """
-        # enable cpu garment and deformable
-        self.physics_interface = acquire_physx_interface()
-        self.physics_interface.overwrite_gpu_setting(1)
-
-        # expose physics context
-        self.physics_context = sim.sim.get_physics_context()
-
     def close(self):
-        # IsaacLab's backend owns the timeline STOP subscription.  Closing the
-        # timeline first dispatches that callback while the backend still has
-        # live PhysX views, which can hang or invalidate resources underneath
-        # the backend's own cleanup.  A missing backend means that this env is
-        # already closed, so leave the shared timeline and stage untouched.
-        if self.sim is None:
-            return
-
-        backend = self.sim
-        # Keep the reference on failure so callers can retry cleanup and, more
-        # importantly, do not touch shared simulator state after a failed
-        # backend close.  The backend exception intentionally propagates.
-        backend.close()
-        self.sim = None
-
-        try:
-            import omni.timeline
-
-            tl = omni.timeline.get_timeline_interface()
-            tl.stop()
-            tl.set_current_time(0.0)
-        except Exception as e:
-            print("[restart] timeline stop/set failed:", e)
-
-        try:
-            import omni.usd
-
-            ctx = omni.usd.get_context()
-            ctx.close_stage()
-            ctx.new_stage()
-        except Exception as e:
-            print("[restart] close_stage failed:", e)
+        if self.sim is not None:
+            self.sim.close()
+            self.sim = None
 
     def update_seed(self, seed: Any | None = None):
         global_seed, _ = self._process_seed_input(seed)
@@ -249,7 +182,7 @@ class BaseEnv(gym.Env):
         self.sim.reset(options=options)
 
     def _setup_scene(self, sim: IsaacRLEnv):
-        self.setup_physics(sim)
+        pass
 
     def _reset_idx(self, env, env_ids=None):
         pass
@@ -286,7 +219,7 @@ class BaseEnv(gym.Env):
     # ------------------------------------------------------------------
     @staticmethod
     def _is_sequence_seed(seed: Any) -> bool:
-        return isinstance(seed, SequenceABC) and not isinstance(seed, (str, bytes))
+        return isinstance(seed, SequenceABC) and not isinstance(seed, str | bytes)
 
     def _set_global_seed(self, seed_value: int):
         self._global_seed = int(seed_value)
