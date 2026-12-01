@@ -54,7 +54,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.episodes < 1:
         parser.error("--episodes must be positive")
-    cameras = args.cameras or ["cam_high", "cam_left_wrist", "cam_right_wrist"]
+    cameras = args.cameras or ["cam_head", "cam_left_wrist", "cam_right_wrist"]
     try:
         result = check_run(args.run_dir, args.episodes, cameras)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
