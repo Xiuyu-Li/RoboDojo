@@ -3,10 +3,10 @@
 from typing import Any, Dict, Literal
 
 import carb
-import isaacsim.core.utils.stage as stage_utils
 from pxr import PhysxSchema, UsdPhysics, UsdShade
 
 from env.scene_manager.objects.physics_utils import get_or_apply_api
+from env.scene_manager.objects.sim_api import get_current_stage
 from utils.usd_schema import safe_set_attribute_on_schema
 
 
@@ -46,7 +46,7 @@ class PhysicsMaterial:
         self._name = name
         self._prim_path = prim_path
 
-        stage = stage_utils.get_current_stage()
+        stage = get_current_stage()
         if stage.GetPrimAtPath(prim_path).IsValid():
             carb.log_info(f"Physics Material Prim already defined at path: {prim_path}")
             self._material = UsdShade.Material(stage.GetPrimAtPath(prim_path))
@@ -101,5 +101,5 @@ class PhysicsMaterial:
 
     @property
     def material(self) -> UsdShade.Material:
-        """USD shade material expected by isaacsim apply_physics_material."""
+        """USD shade material for the Lab physics-material binding API."""
         return self._material

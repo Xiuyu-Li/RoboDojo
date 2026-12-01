@@ -5,6 +5,7 @@ from typing import List, Literal
 
 from isaaclab.assets.articulation import ArticulationCfg
 from isaaclab.scene import InteractiveSceneCfg
+from isaaclab.utils.math import convert_quat
 import numpy as np
 from omegaconf import DictConfig, OmegaConf
 import torch
@@ -89,10 +90,9 @@ class RobotManager:
         for idx, robot in enumerate(self.robot_list):
             key = self.robot_key[idx]
             if robot.robot_type == "arm":
-                target_joints = key.data.default_joint_pos.clone()
-                target_vel = key.data.default_joint_vel.clone()
-                key.set_joint_position_target(target_joints)
-                key.set_joint_velocity_target(target_vel)
+                commands = key.actuators.target_command
+                commands.set_position_index(value=key.data.default_joint_pos.torch)
+                commands.set_velocity_index(value=key.data.default_joint_vel.torch)
 
     def set_robot_init_state(self, env_idx_list=None):
         if env_idx_list is None:
@@ -144,29 +144,17 @@ class RobotManager:
         results = {}
         key = self.robot_key[self.robot_list.index(robot)]
         entity_link = key.body_names
-        env_origin_pos = deepcopy(self.scene.env_origins)
-        link_pose = key.data.body_link_pose_w.clone()
-
         if link_name not in entity_link:
             raise ValueError(f"Link name {link_name} not found in robot {robot.robot_name}")
 
         link_idx = entity_link.index(link_name)
+        link_pose = key.data.body_link_pose_w.torch[:, link_idx].clone()
+        link_pose[:, 3:] = convert_quat(link_pose[:, 3:], to="wxyz")
+        if is_relative:
+            link_pose[:, :3] -= self.scene.env_origins
+        link_pose = link_pose.cpu().numpy()
         for env_idx in range(self.num_envs):
-            if env_idx in env_idx_list:
-                pose = deepcopy(link_pose[env_idx][link_idx])
-                if not is_relative:
-                    results[env_idx] = np.array(pose.cpu())
-                else:
-                    origin_pos = env_origin_pos[env_idx]
-                    # pose: [x, y, z, qw, qx, qy, qz] in world frame
-                    # origin_pos: [x, y, z] of env origin in world frame
-                    # relative position = world_pos - origin_pos (origin has translation only)
-                    rel_pose = pose.clone()
-                    rel_pose[:3] = rel_pose[:3] - origin_pos
-                    results[env_idx] = np.array(rel_pose.cpu())
-
-            else:
-                results[env_idx] = None
+            results[env_idx] = link_pose[env_idx].copy() if env_idx in env_idx_list else None
         return results
 
     def get_joint(self, robot, env_idx_list=None):
@@ -176,7 +164,7 @@ class RobotManager:
         results = {}
         key = self.robot_key[self.robot_list.index(robot)]
         arm_indices = robot.arm_joint_indices
-        joint_state = key.data.joint_pos.clone()
+        joint_state = key.data.joint_pos.torch
         for env_idx in range(self.num_envs):
             if env_idx in env_idx_list:
                 joints = deepcopy(joint_state[env_idx][arm_indices])
@@ -192,7 +180,7 @@ class RobotManager:
         results = {}
         key = self.robot_key[self.robot_list.index(robot)]
         gripper_indices = robot.gripper_joint_indices
-        joint_state = key.data.joint_pos.clone()
+        joint_state = key.data.joint_pos.torch
         for env_idx in range(self.num_envs):
             if env_idx in env_idx_list:
                 joints = deepcopy(joint_state[env_idx][gripper_indices])
@@ -365,6 +353,8 @@ class RobotManager:
             if isinstance(meta_control_list[env_idx], MetaControl):
                 plan_num += 1
                 plan_lst.append(env_idx)
+        if not plan_lst:
+            return
         for robot in self.robot_list:
             if robot.robot_type == "arm":
                 action_dim = len(robot.arm_joint_indices)
@@ -395,14 +385,13 @@ class RobotManager:
                         dtype=torch.float32,
                     )
 
-                env_ids = torch.tensor(plan_lst, dtype=torch.int32, device=arm_velocity.device)
-                arm.set_joint_position_target(arm_position, joint_ids=robot.arm_joint_indices, env_ids=env_ids)  # arm
-                arm.set_joint_velocity_target(arm_velocity, joint_ids=robot.arm_joint_indices, env_ids=env_ids)  # arm
-                arm.set_joint_position_target(
-                    gripper_position,
-                    joint_ids=robot.gripper_joint_indices,
-                    env_ids=env_ids,
-                )  # gripper
+                commands = arm.actuators.target_command
+                env_ids = torch.tensor(plan_lst, dtype=torch.int32, device=sim.device)
+                commands.set_position_index(value=arm_position, joint_ids=robot.arm_joint_indices, env_ids=env_ids)
+                commands.set_velocity_index(value=arm_velocity, joint_ids=robot.arm_joint_indices, env_ids=env_ids)
+                commands.set_position_index(
+                    value=gripper_position, joint_ids=robot.gripper_joint_indices, env_ids=env_ids
+                )
             else:
                 pass
 
@@ -624,7 +613,7 @@ class RobotManager:
             prim_path=f"{ENV_REGEX_NAMESPACE}/robot{idx}",
             init_state=ArticulationCfg.InitialStateCfg(
                 pos=base_pose[:3],
-                rot=base_pose[-4:],
+                rot=tuple(convert_quat(np.asarray(base_pose[-4:]), to="xyzw")),
                 joint_pos=scene_cfg.init_state.joint_pos,
             ),
         )
