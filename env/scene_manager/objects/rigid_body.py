@@ -23,9 +23,13 @@ class RigidBody:
         if simulation_view is None:
             return None
         if simulation_view is not self._simulation_view or self._body_view is None:
-            body_view = simulation_view.create_rigid_body_view(self.prim.paths[0])
-            if body_view.count != 1:
-                raise RuntimeError(f"Expected one PhysX rigid body at {self.prim.paths[0]}, got {body_view.count}")
+            path = self.prim.paths[0]
+            body_view = simulation_view.create_rigid_body_view(path)
+            if body_view is None or not body_view.check():
+                raise RuntimeError(f"PhysX rigid body at {path} is unavailable in the simulation view")
+            count = body_view.count
+            if count != 1:
+                raise RuntimeError(f"Expected one PhysX rigid body at {path}, got {count}")
             self._simulation_view = simulation_view
             self._body_view = body_view
         return self._body_view
