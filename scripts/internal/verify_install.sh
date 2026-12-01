@@ -27,7 +27,7 @@ Options:
   --sim-env NAME        Simulator conda env for Isaac imports (default: RoboDojo)
   --policy-env NAME     Optional policy conda env to check
   --summary PATH        Write JSON summary to PATH
-  --skip-isaac          Skip isaacsim/isaaclab import check
+  --skip-isaac          Skip Isaac package/version/public-API checks
   --skip-conda          Skip conda env existence checks
   --skip-policy         Skip policy-dir/deploy/checkpoint checks
   -h, --help            Show this help
@@ -263,18 +263,17 @@ else
 fi
 
 if [[ "${skip_isaac}" == "true" ]]; then
-  record "WARN" "Isaac imports" "skipped by --skip-isaac"
-elif command -v conda >/dev/null 2>&1; then
-  if conda run -n "${sim_env}" python - <<'PY'; then
-import isaacsim  # noqa: F401
-import isaaclab  # noqa: F401
-PY
-    record "PASS" "Isaac imports" "isaacsim and isaaclab import in ${sim_env}"
-  else
-    record "FAIL" "Isaac imports" "isaacsim/isaaclab import failed in ${sim_env}"
-  fi
+  record "WARN" "Isaac packages" "skipped by --skip-isaac"
 else
-  record "FAIL" "Isaac imports" "conda unavailable; cannot check ${sim_env}"
+  verify_sim=(python3 "${ROOT_DIR}/scripts/internal/verify_sim_stack.py")
+  if [[ "${skip_conda}" != "true" ]] && command -v conda >/dev/null 2>&1; then
+    verify_sim=(conda run -n "${sim_env}" "${verify_sim[@]}")
+  fi
+  if "${verify_sim[@]}"; then
+    record "PASS" "Isaac packages" "Sim 6.2.0.0, Lab 3.0.0, Torch cu130, cuRobo cu13"
+  else
+    record "FAIL" "Isaac packages" "version or CuRobo API check failed"
+  fi
 fi
 
 if [[ -n "${summary_path}" ]]; then
