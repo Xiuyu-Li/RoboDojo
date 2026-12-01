@@ -150,9 +150,3 @@ def exit_for_shell_restart(
     )
     _flush_streams()
     _hard_exit(exit_fn)
-
-
-# Keep the old private spellings available to callers that imported the
-# helpers from an earlier revision.  They are aliases, not simulator imports.
-_restart_or_exit = restart_or_exit
-_exit_for_shell_restart = exit_for_shell_restart

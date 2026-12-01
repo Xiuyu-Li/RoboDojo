@@ -230,6 +230,7 @@ fi
 
 load_tasks() {
   python3 - "${ROOT_DIR}" "${only_tasks}" "${tasks_file}" "${limit}" "${dimensions}" <<'PY'
+import json
 from pathlib import Path
 import sys
 
@@ -244,11 +245,13 @@ import subprocess
 inventory_cmd = [
     sys.executable,
     str(root / "scripts" / "internal" / "task_inventory.py"),
-    "--only-runnable",
+    "--format", "json",
 ]
 if dimensions:
     inventory_cmd.extend(["--dimension", dimensions])
-task_names = subprocess.check_output(inventory_cmd, text=True).splitlines()
+inventory = json.loads(subprocess.check_output(inventory_cmd, text=True))
+tasks = {task["name"]: task for task in inventory["tasks"]}
+task_names = [name for name, task in tasks.items() if task["runnable"]]
 
 selected = None
 if only:
@@ -262,9 +265,11 @@ if tasks_file:
     selected = (selected or []) + file_tasks
 if selected is not None:
     wanted = set(selected)
-    unknown = sorted(wanted - set(task_names))
+    unknown = sorted(wanted - tasks.keys())
     if unknown:
         raise SystemExit(f"unknown task(s): {', '.join(unknown)}")
+    for name in sorted(wanted - set(task_names)):
+        raise SystemExit(f"{name}: {tasks[name]['unsupported_reason'] or 'task has no runnable configuration'}")
     task_names = [name for name in task_names if name in wanted]
 if limit:
     task_names = task_names[: int(limit)]

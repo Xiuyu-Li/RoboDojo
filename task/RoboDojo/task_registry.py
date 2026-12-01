@@ -6,6 +6,8 @@ import importlib
 import importlib.util
 from pathlib import Path
 
+import yaml
+
 
 def load_task_class(task_name: str):
     module_name = f"{__package__}.tasks.{task_name}"
@@ -19,3 +21,11 @@ def load_task_class(task_name: str):
 
 def task_config_path(config_dir: str | Path, task_name: str) -> Path:
     return Path(config_dir) / f"{task_name}.yml"
+
+
+def unsupported_reason(config_path: Path) -> str | None:
+    with config_path.open(encoding="utf-8") as stream:
+        config = yaml.safe_load(stream) or {}
+    if config.get("Fluid"):
+        return "liquid tasks require GPU particle simulation, which is not supported by this evaluation runner"
+    return None

@@ -3,17 +3,16 @@ from copy import deepcopy
 import os
 from typing import List, Tuple
 
-from isaacsim.core.prims import SingleGeometryPrim
-from isaacsim.core.simulation_manager import SimulationManager
-from isaacsim.core.utils.prims import is_prim_path_valid
-from isaacsim.core.utils.semantics import add_labels, remove_labels
-from isaacsim.core.utils.stage import add_reference_to_stage, get_current_stage
-from isaacsim.core.utils.string import find_unique_string_name
-from isaacsim.sensors.camera import Camera
+from isaacsim.core.experimental.prims import GeomPrim
+from isaacsim.core.experimental.utils.prim import is_prim_valid
+from isaacsim.core.experimental.utils.semantics import add_labels, remove_all_labels
+from isaacsim.core.experimental.utils.stage import add_reference_to_stage, get_current_stage
+from isaacsim.sensors.experimental.rtx import RtxCamera
 import numpy as np
 from numpy import ndarray
 from omegaconf import DictConfig, OmegaConf
 import torch
+import warp as wp
 
 from env.environment.isaac.isaac_rl_env import IsaacRLEnv
 from env.global_configs import *
@@ -59,16 +58,36 @@ class CameraManager:
         self.init_config = camera_config
         self.device = device
         self.sim: IsaacRLEnv = None
-        self.cameras: List[List[Camera]] = []  # List of cameras for all environments
+        self.cameras: List[List[RtxCamera]] = []  # List of cameras for all environments
         self.cameras_xform_path: List[List[str]] = []  # List of camera xforms path
-        self.cameras_xform: List[List[SingleGeometryPrim]] = []  # List of camera xforms
+        self.cameras_xform: List[List[GeomPrim]] = []  # List of camera xforms
         self.camera_names: List[List[str]] = []  # List of camera names
+        self.camera_resolutions: List[List[Tuple[int, int]]] = []
         self.action_noise: List[
             List[Tuple[ndarray]]
         ] = []  # Describes noise in coordinates and orientation when a camera moves, read from config
         self.camera_poses: List[List[ndarray]] = []
+        self.generation = 0
         self._seeds_per_env: List[int] | None = None
         self.update_env_seeds(seeds_per_env)
+
+    @staticmethod
+    def _unique_prim_path(initial_path: str) -> str:
+        path = initial_path
+        suffix = 1
+        while is_prim_valid(path):
+            path = f"{initial_path}_{suffix}"
+            suffix += 1
+        return path
+
+    @staticmethod
+    def _single_pose_to_torch(pose) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Convert a one-prim modern Warp pose to the historical CPU torch pair."""
+        position, orientation = pose
+        return (
+            wp.to_torch(position)[0].detach().cpu(),
+            wp.to_torch(orientation)[0].detach().cpu(),
+        )
 
     def update_env_seeds(self, seeds: Sequence[int] | None):
         """Update per-environment seed list used for camera randomness."""
@@ -94,8 +113,16 @@ class CameraManager:
         for env_xforms in self.cameras_xform:
             for camera_xform in env_xforms:
                 try:
-                    prim = camera_xform.prim
-                    if prim is None or not prim.IsValid():
+                    if not camera_xform.valid or not camera_xform.prims[0].IsValid():
+                        return False
+                except Exception:
+                    return False
+        if not self.cameras or len(self.cameras) != self.num_envs:
+            return False
+        for env_cameras in self.cameras:
+            for camera in env_cameras:
+                try:
+                    if not camera.valid or not camera.prims[0].IsValid():
                         return False
                 except Exception:
                     return False
@@ -106,7 +133,7 @@ class CameraManager:
         stage = get_current_stage()
         for env_paths in self.cameras_xform_path:
             for prim_path in env_paths:
-                if is_prim_path_valid(prim_path):
+                if is_prim_valid(prim_path):
                     try:
                         stage.RemovePrim(prim_path)
                     except Exception:
@@ -120,6 +147,7 @@ class CameraManager:
         self.camera_names = []
         self.action_noise = []
         self.camera_poses = []
+        self.camera_resolutions = []
 
     def _rebuild_cameras(self):
         """Recreate cameras and xforms when previous handles expired."""
@@ -130,6 +158,7 @@ class CameraManager:
         self.camera_names = []
         self.action_noise = []
         self.camera_poses = []
+        self.camera_resolutions = []
         self.create_cameras()
 
     def initialize(self, sim: IsaacRLEnv):
@@ -146,11 +175,10 @@ class CameraManager:
     def post_init(self):
         """
         This method should be called after the simulation context is created.
+
+        Modern prim wrappers maintain their own physics-ready callbacks.
         """
-        self.physics_sim_view = SimulationManager.get_physics_sim_view()
-        for env_id in range(self.num_envs):
-            for camera_xform in self.cameras_xform[env_id]:
-                camera_xform.initialize(self.physics_sim_view)
+        pass
 
     def create_cameras(self):
         """
@@ -167,6 +195,7 @@ class CameraManager:
             self.cameras_xform.append([])
             self.action_noise.append([])
             self.camera_names.append([])
+            self.camera_resolutions.append([])
             cam_id = 0
             config = deepcopy(OmegaConf.to_container(self.init_config, resolve=True))
             if "output_dir" in config:
@@ -179,8 +208,7 @@ class CameraManager:
                 config.pop("enable_tiled")
             if "colorize_depth" in config:
                 self.colorize_depth = config.pop("colorize_depth")
-            if "default_frequency" in config:
-                default_frequency = config.pop("default_frequency")
+            default_frequency = float(config.pop("default_frequency", 0.0))
             if "annotator" in config:
                 config.pop("annotator")
             random_config = config.pop("random", {})
@@ -190,15 +218,11 @@ class CameraManager:
             for camera_name, camera_config in self.camera_config.items():
                 self.camera_names[env_id].append(camera_name)
                 if camera_config.camera.get("mount_link") is not None:
-                    cur_camera_xform_path = find_unique_string_name(
-                        env_name + "/" + camera_config.camera.mount_link + "/" + f"Camera_{cam_id}",
-                        is_unique_fn=lambda x: not is_prim_path_valid(x),
+                    cur_camera_xform_path = self._unique_prim_path(
+                        env_name + "/" + camera_config.camera.mount_link + "/" + f"Camera_{cam_id}"
                     )
                 else:
-                    cur_camera_xform_path = find_unique_string_name(
-                        env_name + f"/Camera_{cam_id}",
-                        is_unique_fn=lambda x: not is_prim_path_valid(x),
-                    )
+                    cur_camera_xform_path = self._unique_prim_path(env_name + f"/Camera_{cam_id}")
                 self.cameras_xform_path[env_id].append(cur_camera_xform_path)
 
                 random_cfg = None
@@ -235,15 +259,12 @@ class CameraManager:
                         raise ValueError(f"Camera type {camera_config.camera.type} not found in visual template map.")
                     add_reference_to_stage(
                         usd_path=os.path.join(ASSETS_PATH, "Sensor/Camera/kinect.usd"),
-                        prim_path=cur_camera_xform_path,
+                        path=cur_camera_xform_path,
                     )
-                    cur_camera_xform = SingleGeometryPrim(
-                        prim_path=cur_camera_xform_path,
-                        name=find_unique_string_name(
-                            camera_name,
-                            is_unique_fn=lambda x: not is_prim_path_valid(x),
-                        ),
-                        collision=False,
+                    cur_camera_xform = GeomPrim(
+                        paths=cur_camera_xform_path,
+                        reset_xform_op_properties=True,
+                        apply_collision_apis=False,
                     )
                     # apply semantic label to camera xform
                     self._set_camera_semantics(cur_camera_xform, camera_name, camera_config)
@@ -251,14 +272,16 @@ class CameraManager:
 
                     cur_camera_path = cur_camera_xform_path + args_info["path"]
                     cur_camera_resolution = args_info["resolution"]
-                    cur_camera = Camera(
-                        prim_path=cur_camera_path,
-                        resolution=cur_camera_resolution,
-                        frequency=default_frequency,
-                        position=visual_args_info["position"],
-                        orientation=visual_args_info["orientation"],
+                    cur_camera = RtxCamera(
+                        path=cur_camera_path,
+                        tick_rate=default_frequency,
+                    )
+                    cur_camera.set_local_poses(
+                        translations=visual_args_info["position"],
+                        orientations=visual_args_info["orientation"],
                     )
                     self.cameras[env_id].append(cur_camera)
+                    self.camera_resolutions[env_id].append(tuple(cur_camera_resolution))
 
                 elif camera_config.camera.mesh == "realsense":
                     visual_args_info = VISUAL_MAP.get("realsense", None)
@@ -266,84 +289,80 @@ class CameraManager:
                         raise ValueError(f"Camera type {camera_config.camera.type} not found in visual template map.")
                     add_reference_to_stage(
                         usd_path=os.path.join(ASSETS_PATH, "Sensor/Camera/realsense.usd"),
-                        prim_path=cur_camera_xform_path,
+                        path=cur_camera_xform_path,
                     )
-                    cur_camera_xform = SingleGeometryPrim(
-                        prim_path=cur_camera_xform_path,
-                        name=find_unique_string_name(
-                            camera_name,
-                            is_unique_fn=lambda x: not is_prim_path_valid(x),
-                        ),
-                        collision=True,
+                    cur_camera_xform = GeomPrim(
+                        paths=cur_camera_xform_path,
+                        reset_xform_op_properties=True,
+                        apply_collision_apis=True,
                     )
                     # apply semantic label to camera xform
                     self._set_camera_semantics(cur_camera_xform, camera_name, camera_config)
                     self.cameras_xform[env_id].append(cur_camera_xform)
                     cur_camera_path = cur_camera_xform_path + args_info["path"]
                     cur_camera_resolution = args_info["resolution"]
-                    cur_camera = Camera(
-                        prim_path=cur_camera_path,
-                        resolution=cur_camera_resolution,
-                        frequency=default_frequency,
-                        position=visual_args_info["position"],
-                        orientation=visual_args_info["orientation"],
+                    cur_camera = RtxCamera(
+                        path=cur_camera_path,
+                        tick_rate=default_frequency,
+                    )
+                    cur_camera.set_local_poses(
+                        translations=visual_args_info["position"],
+                        orientations=visual_args_info["orientation"],
                     )
                     self.cameras[env_id].append(cur_camera)
+                    self.camera_resolutions[env_id].append(tuple(cur_camera_resolution))
                 elif camera_config.camera.mesh in VISUAL_MAP.keys():
                     visual_args_info = VISUAL_MAP.get(camera_config.camera.mesh, None)
                     if visual_args_info is None:
                         raise ValueError(
-                            f"Camera mesh {camera_config.camera.mesh} specified for camera type {camera_config.camera.type} not found in visual template map."
+                            f"Camera mesh {camera_config.camera.mesh} specified for camera type "
+                            f"{camera_config.camera.type} not found in visual template map."
                         )
                     if visual_args_info.get("asset_path") is not None:
                         add_reference_to_stage(
                             usd_path=os.path.join(ASSETS_PATH, visual_args_info["asset_path"]),
-                            prim_path=cur_camera_xform_path,
+                            path=cur_camera_xform_path,
                         )
                     else:
                         get_current_stage().DefinePrim(cur_camera_xform_path, "Xform")
-                    cur_camera_xform = SingleGeometryPrim(
-                        prim_path=cur_camera_xform_path,
-                        name=find_unique_string_name(
-                            camera_name,
-                            is_unique_fn=lambda x: not is_prim_path_valid(x),
-                        ),
-                        collision=False,
+                    cur_camera_xform = GeomPrim(
+                        paths=cur_camera_xform_path,
+                        reset_xform_op_properties=True,
+                        apply_collision_apis=False,
                     )
                     self.cameras_xform[env_id].append(cur_camera_xform)
                     cur_camera_path = cur_camera_xform_path + f"/{camera_name}"
                     cur_camera_resolution = args_info["resolution"]
-                    cur_camera = Camera(
-                        prim_path=cur_camera_path,
-                        resolution=cur_camera_resolution,
-                        frequency=default_frequency,
+                    cur_camera = RtxCamera(
+                        path=cur_camera_path,
+                        tick_rate=default_frequency,
                     )
-                    cur_camera.set_lens_distortion_model("pinhole")
-                    cur_camera.set_local_pose(
-                        visual_args_info["position"],
-                        visual_args_info["orientation"],
-                        "usd",
+                    cur_camera.set_local_poses(
+                        translations=visual_args_info["position"],
+                        orientations=visual_args_info["orientation"],
                     )
                     if args_info.get("focal_length") is not None:
-                        cur_camera.set_focal_length(args_info["focal_length"])
+                        cur_camera.camera.set_focal_lengths(args_info["focal_length"])
                     if args_info.get("horizontal_aperture") is not None:
-                        cur_camera.set_horizontal_aperture(args_info["horizontal_aperture"], False)
+                        cur_camera.camera.set_apertures(horizontal_apertures=args_info["horizontal_aperture"])
                     if args_info.get("vertical_aperture") is not None:
-                        cur_camera.set_vertical_aperture(args_info["vertical_aperture"], False)
+                        cur_camera.camera.set_apertures(vertical_apertures=args_info["vertical_aperture"])
                     if args_info.get("clipping_range") is not None:
-                        cur_camera.set_clipping_range(
-                            near_distance=args_info["clipping_range"][0],
-                            far_distance=args_info["clipping_range"][1],
+                        cur_camera.camera.set_clipping_ranges(
+                            near_distances=args_info["clipping_range"][0],
+                            far_distances=args_info["clipping_range"][1],
                         )
                     self.cameras[env_id].append(cur_camera)
+                    self.camera_resolutions[env_id].append(tuple(cur_camera_resolution))
 
                 cam_id += 1
             self.num_cams = cam_id
+        self.generation += 1
         return
 
     def _set_camera_semantics(
         self,
-        camera_xform: SingleGeometryPrim,
+        camera_xform: GeomPrim,
         camera_name: str,
         camera_config: DictConfig,
     ):
@@ -353,7 +372,7 @@ class CameraManager:
         """
         try:
             # remove existing labels on xform and its descendants
-            remove_labels(camera_xform.prim, include_descendants=True)
+            remove_all_labels(camera_xform.prims[0], include_descendants=True)
             semantic_label = None
             # support optional semantic label from config
             try:
@@ -363,7 +382,7 @@ class CameraManager:
                 semantic_label = None
             if not semantic_label:
                 semantic_label = str(camera_name)
-            add_labels(camera_xform.prim, [semantic_label])
+            add_labels(camera_xform.prims[0], labels=[semantic_label])
         except Exception:
             pass
 
@@ -427,11 +446,11 @@ class CameraManager:
                 else:
                     position = torch.tensor([0, 0, 1])
                 final_position = position + random_pos
-                cur_camera_xform.set_local_pose(
-                    final_position,
-                    orientation,
+                cur_camera_xform.set_local_poses(
+                    translations=final_position.detach().cpu().numpy(),
+                    orientations=orientation.detach().cpu().numpy(),
                 )
-                self.camera_poses[env_id].append(cur_camera_xform.get_local_pose())
+                self.camera_poses[env_id].append(self._single_pose_to_torch(cur_camera_xform.get_local_poses()))
                 cam_id += 1
 
         return
@@ -469,13 +488,13 @@ class CameraManager:
     def get_camera_extrinsics(self, cam_id: int, env_id: int) -> np.ndarray:
         """
         Return 4x4 camera-to-world matrix for the given camera (world frame).
-        Uses get_world_pose so mounted (wrist) cameras are correctly handled.
+        Uses the world pose so mounted (wrist) cameras are correctly handled.
         Quaternion convention: (w, x, y, z).
         """
         camera_xform = self.cameras_xform[env_id][cam_id]
-        pos, quat = camera_xform.get_world_pose()
-        pos = pos.cpu().numpy().astype(np.float64)
-        quat = quat.cpu().numpy().astype(np.float64)
+        pos, quat = self._single_pose_to_torch(camera_xform.get_world_poses())
+        pos = pos.numpy().astype(np.float64)
+        quat = quat.numpy().astype(np.float64)
         w, x, y, z = quat[0], quat[1], quat[2], quat[3]
         R = np.array(
             [

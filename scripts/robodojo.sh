@@ -155,6 +155,7 @@ EOF
     echo "[robodojo eval] --policy-dir, --task, --ckpt, and --policy-env are required" >&2
     exit 2
   fi
+  run_tasks --validate-task "${task}"
   if [[ ! -f "${policy_dir}/eval.sh" ]]; then
     echo "[robodojo eval] policy eval.sh not found: ${policy_dir}/eval.sh" >&2
     exit 1
@@ -346,6 +347,7 @@ run_client() {
   local ckpt="external"
   local action_type="ee"
   local eval_num="${EVAL_NUM:-}"
+  local num_envs=""
   local connect_timeout="5"
   local only_tasks=""
   local tasks_file=""
@@ -369,6 +371,7 @@ run_client() {
       --ckpt) need_value "$@"; ckpt="$2"; shift 2 ;;
       --action-type) need_value "$@"; action_type="$2"; shift 2 ;;
       --eval-num) need_value "$@"; eval_num="$2"; shift 2 ;;
+      --num-envs) need_value "$@"; num_envs="$2"; shift 2 ;;
       --connect-timeout) need_value "$@"; connect_timeout="$2"; shift 2 ;;
       --only) need_value "$@"; only_tasks="$2"; shift 2 ;;
       --tasks-file) need_value "$@"; tasks_file="$2"; shift 2 ;;
@@ -405,6 +408,7 @@ Required:
 
 Common options:
   --eval-num NUM|native  Override EVAL_NUM for this run; `native` uses per-task counts
+  --num-envs NUM         Override the simulator environment count per client process
   --env-cfg NAME         env_cfg stem (default: arx_x5)
   --seed NUM             Eval seed / layout seed (default: 0)
   --env-gpu ID           Isaac Sim GPU (default: 0)
@@ -427,6 +431,14 @@ EOF
         ;;
     esac
   done
+
+  if [[ -n "${num_envs}" ]]; then
+    if [[ ! "${num_envs}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "[robodojo client] --num-envs must be a positive integer" >&2
+      return 1
+    fi
+    export ROBODOJO_NUM_ENVS="${num_envs}"
+  fi
 
   if [[ -n "${policy_dir}" ]]; then
     validate_policy_dir "${policy_dir}" "client"
@@ -501,6 +513,8 @@ EOF
     return $?
   fi
 
+  run_tasks --validate-task "${task}"
+
   if [[ -z "${policy_host}" || -z "${policy_port}" ]]; then
     echo "[robodojo client] single-task mode requires --task, --policy-host, and --policy-port" >&2
     exit 2
@@ -517,7 +531,7 @@ EOF
   fi
 
   local client_args=(
-    --dataset_name "${dataset}"
+    --bench_name "${dataset}"
     --task_name "${task}"
     --env_cfg_type "${env_cfg}"
     --policy_name "${policy_name}"
