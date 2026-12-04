@@ -3,11 +3,15 @@ import random
 from isaacsim.core.experimental.prims import GeomPrim
 import numpy as np
 from omegaconf import DictConfig
-from pxr import UsdPhysics
 import torch
 
 from env.scene_manager.objects.physics_material import PhysicsMaterial
-from env.scene_manager.objects.physics_utils import enable_collision_tree, enable_contact_report, set_kinematic_body
+from env.scene_manager.objects.physics_utils import (
+    enable_collision_tree,
+    enable_contact_report,
+    remove_rigid_bodies,
+    set_kinematic_body,
+)
 from env.scene_manager.objects.rigid_body import RigidBody
 from env.scene_manager.objects.sim_api import (
     add_reference_to_stage,
@@ -56,8 +60,8 @@ class GeometryObject:
         self.default_ori = tuple(default_ori)
         self.scale = tuple(scale)
         collision = bool(self.physics_config.get("collision", False))
-        if self.prim.HasAPI(UsdPhysics.RigidBodyAPI):
-            UsdPhysics.RigidBodyAPI(self.prim).CreateRigidBodyEnabledAttr().Set(False)
+        kinematic = bool(self.physics_config.get("kinematic", False))
+        remove_rigid_bodies(self.prim, include_root=not kinematic)
         if collision:
             enable_collision_tree(self.prim)
         self._geom = GeomPrim(
@@ -68,7 +72,7 @@ class GeometryObject:
             reset_xform_op_properties=True,
         )
         self._rigid = None
-        if self.physics_config.get("kinematic", False):
+        if kinematic:
             set_kinematic_body(self.prim)
             self._rigid = RigidBody(prim_path)
         if self.physics_config.get("contact_report", False):

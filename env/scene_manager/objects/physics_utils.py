@@ -36,6 +36,29 @@ def enable_collision_tree(root_prim):
         UsdPhysics.CollisionAPI(prim).CreateCollisionEnabledAttr().Set(True)
 
 
+def remove_rigid_bodies(root_prim, include_root: bool = True):
+    """Disable and remove ``RigidBodyAPI`` schemas on ``root_prim`` and/or its descendants.
+
+    Some USD assets author ``UsdPhysics.RigidBodyAPI`` on the root prim (e.g.
+    the ``bread_shelf`` geometry) or on child prims.  On Isaac Sim 6.2 with GPU
+    PhysX, a disabled but still applied schema on static geometry leads to
+    ``FabricMapper: paths and attributes arrays size mismatch`` and GPU faults
+    when the scene loads.
+    """
+    if root_prim is None or not root_prim.IsValid():
+        return
+    for prim in Usd.PrimRange(root_prim):
+        if prim.IsInstanceProxy():
+            continue
+        if not include_root and prim == root_prim:
+            continue
+        if prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            UsdPhysics.RigidBodyAPI(prim).CreateRigidBodyEnabledAttr().Set(False)
+            prim.RemoveAPI(UsdPhysics.RigidBodyAPI)
+        if prim.HasAPI(PhysxSchema.PhysxRigidBodyAPI):
+            prim.RemoveAPI(PhysxSchema.PhysxRigidBodyAPI)
+
+
 def disable_nested_rigid_bodies(root_prim):
     """Disable and remove redundant ``RigidBodyAPI`` schemas on descendants of ``root_prim``.
 
@@ -46,14 +69,7 @@ def disable_nested_rigid_bodies(root_prim):
     descendant rigid-body APIs lets all descendant colliders merge cleanly into
     the single root rigid body.
     """
-    if root_prim is None or not root_prim.IsValid():
-        return
-    for prim in Usd.PrimRange(root_prim):
-        if prim == root_prim or prim.IsInstanceProxy():
-            continue
-        if prim.HasAPI(UsdPhysics.RigidBodyAPI):
-            UsdPhysics.RigidBodyAPI(prim).CreateRigidBodyEnabledAttr().Set(False)
-            prim.RemoveAPI(UsdPhysics.RigidBodyAPI)
+    remove_rigid_bodies(root_prim, include_root=False)
 
 
 def set_kinematic_body(prim):
