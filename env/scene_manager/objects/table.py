@@ -73,9 +73,9 @@ class Table:
             dynamic_friction=0.8,
             restitution=0,
         )
-        bind_physics_material(prim_path, self.physics_material_path)
         self._rigid = None
         if not self.is_static:
+            bind_physics_material(prim_path, self.physics_material_path)
             self._rigid = RigidBody(prim_path, masses=[max(self.mass, 0.05)])
 
         self.mdl_file_path = mdl_file_path
