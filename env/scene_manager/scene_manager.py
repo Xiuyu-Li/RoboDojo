@@ -759,9 +759,9 @@ class SceneManager:
         self.pending_initialization.clear()
         self.setup_scene = False
         for env_id in range(self.num_envs):
-            self.clear_scene_objects(env_id)
+            self.clear_scene_objects(env_id, closing=True)
             for _, obj in self._parked_objects[env_id].values():
-                self.delete_scene_object(obj)
+                self.delete_scene_object(obj, closing=True)
             self._parked_objects[env_id].clear()
 
             self._lights[env_id].clear()
@@ -771,12 +771,13 @@ class SceneManager:
 
         self._background = None
 
-    def clear_scene_objects(self, env_id: int, exclude_types: List[str] | None = None):
+    def clear_scene_objects(self, env_id: int, exclude_types: List[str] | None = None, *, closing: bool = False):
         """Clear all existing objects in the specified environment.
 
         Args:
             env_id: Environment ID
             exclude_types: Object types to exclude from clearing
+            closing: True during full scene teardown, avoiding live PhysX tensor calls
         """
         exclude_types = exclude_types or []
 
@@ -798,7 +799,7 @@ class SceneManager:
             for obj_key, obj in list(obj_dict.items()):
                 if preserve_kinematic_geometry and obj_type == "geometry" and self._is_kinematic_geometry(obj):
                     continue
-                self.delete_scene_object(obj)
+                self.delete_scene_object(obj, closing=closing)
                 del obj_dict[obj_key]
 
     def relocate_stale_objects(self, env_id: int, obj_types: List[str] = None):
@@ -821,12 +822,26 @@ class SceneManager:
                 for obj in obj_collection[env_id].values():
                     obj.relocate_offscreen()
 
-    def delete_scene_object(self, obj: Any):
+    def delete_scene_object(self, obj: Any, *, closing: bool = False):
         """Delete object based on its type using appropriate method.
 
         Args:
             obj: Object instance to delete
+            closing: True during full scene teardown (skip live PhysX view calls on articulations)
         """
+        if isinstance(obj, ArticulationObject):
+            if closing:
+                # Deleting rigid bodies during teardown invalidates the PhysX
+                # simulationView; avoid calling live tensor APIs in relocate_offscreen().
+                if hasattr(obj, "_link_transform_view"):
+                    obj._link_transform_view = None
+                prim_path = getattr(obj, "prim_path", None) or getattr(obj, "usd_prim_path", None)
+                if prim_path and is_prim_path_valid(prim_path):
+                    delete_prim(prim_path)
+            else:
+                obj.relocate_offscreen()
+            return
+
         if self.device.type == "cuda":
             if isinstance(obj, GarmentObject):
                 if hasattr(obj, "usd_prim_path") and is_prim_path_valid(obj.usd_prim_path):
@@ -842,8 +857,6 @@ class SceneManager:
                     and is_prim_path_valid(obj.container_prim_path)
                 ):
                     delete_prim(obj.container_prim_path)
-            elif isinstance(obj, ArticulationObject):
-                obj.relocate_offscreen()
             else:
                 if hasattr(obj, "prim_path") and is_prim_path_valid(obj.prim_path):
                     delete_prim(obj.prim_path)
@@ -863,8 +876,6 @@ class SceneManager:
                     and is_prim_path_valid(obj.container_prim_path)
                 ):
                     delete_prim(obj.container_prim_path)
-            elif isinstance(obj, ArticulationObject):
-                obj.relocate_offscreen()
             else:
                 if hasattr(obj, "prim_path") and is_prim_path_valid(obj.prim_path):
                     delete_prim(obj.prim_path)
