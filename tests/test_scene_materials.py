@@ -145,3 +145,21 @@ def test_static_table_keeps_default_friction_and_dynamic_table_binds_material(mo
         ("/World/envs/env_0/Table/table_1", "/World/envs/env_0/Table/table_1/physics_material")
     ]
     assert len(calls["rigid_body"]) == 1
+
+
+def test_geometry_object_does_not_bind_physics_material_when_collision_enabled(monkeypatch):
+    calls = _install_scene_stubs(monkeypatch)
+    geometry_mod = importlib.import_module("env.scene_manager.objects.geometry")
+
+    geom = geometry_mod.GeometryObject(
+        prim_path="/World/envs/env_0/Geometry/xylophone_key_0",
+        usd_path="",
+        inst_config={"physics": {"collision": True}, "visual": {}},
+        env_origin=np.zeros(3),
+        default_pos=(0.0, 0.0, 0.0),
+        default_ori=(1.0, 0.0, 0.0, 0.0),
+        scale=(1.0, 1.0, 1.0),
+    )
+    assert geom.physics_material is not None
+    assert len(calls["enable_collision_tree"]) == 1
+    assert calls["bind_physics_material"] == []

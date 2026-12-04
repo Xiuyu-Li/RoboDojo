@@ -12,7 +12,6 @@ from env.scene_manager.objects.rigid_body import RigidBody
 from env.scene_manager.objects.sim_api import (
     add_reference_to_stage,
     as_batch,
-    bind_physics_material,
     bind_visual_material,
     create_preview_surface,
     get_prim_at_path,
@@ -80,8 +79,6 @@ class GeometryObject:
             restitution=self.physics_config.get("restitution", 0.5),
             config=self.physics_config,
         )
-        if collision:
-            bind_physics_material(prim_path, self.physics_material._prim_path)
         self._geom.set_visibilities([self.visual_config.get("visible", True)])
         self._current_color = self.visual_config.get("color")
         if self._current_color is not None:
