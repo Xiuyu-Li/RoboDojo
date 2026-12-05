@@ -1,9 +1,9 @@
-from collections.abc import Sequence
-
 from isaaclab.envs import DirectRLEnvCfg
 from isaaclab.scene import InteractiveSceneCfg
-from isaaclab.sim import PhysxCfg, SimulationCfg
+from isaaclab.sim import SimulationCfg
 from isaaclab.utils import configclass
+from isaaclab_physx.physics import PhysxCfg
+import torch
 
 from env.environment.isaac.direct_rl_env import CustomDirectRLEnv
 
@@ -23,7 +23,8 @@ class IsaacRLEnvCfg(DirectRLEnvCfg):
     sim: SimulationCfg = SimulationCfg(
         device="cuda:0",
         gravity=(0.0, 0.0, -9.81),
-        physx=PhysxCfg(),
+        physics=PhysxCfg(),
+        create_stage_in_memory=True,
     )
 
 
@@ -37,7 +38,6 @@ class IsaacRLEnv(CustomDirectRLEnv):
 
     def _setup_scene(self):
         self.func["_setup_scene"](self)
-        self.scene.clone_environments(copy_from_source=True)
         self.func["_post_setup_scene"](self)
 
     def _get_observations(self):
@@ -52,12 +52,12 @@ class IsaacRLEnv(CustomDirectRLEnv):
     def _get_rewards(self):
         pass
 
-    def _reset_idx(self, env_ids: Sequence[int] | None) -> None:
+    def _reset_idx(self, env_ids: torch.Tensor) -> None:
         super()._reset_idx(env_ids)
         self.func["_reset_idx"](self, env_ids)
 
     def _apply_action(self):
         pass
 
-    def _pre_physics_step(self, actions, env_ids):
+    def _pre_physics_step(self, actions):
         pass

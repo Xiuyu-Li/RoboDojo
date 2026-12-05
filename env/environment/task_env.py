@@ -2,7 +2,7 @@ from contextlib import contextmanager
 from typing import Any, List
 
 from env.camera_manager.camera_manager import CameraManager
-from env.environment.base_env import BaseEnv
+from env.environment.base_env import DEFAULT_SIM_DEVICE, BaseEnv
 from env.robot_manager.control_manager import ControlSeq
 from env.robot_manager.robot_manager import RobotManager
 from env.scene_manager.scene_manager import SceneManager
@@ -17,7 +17,7 @@ class TaskEnv(BaseEnv):
         self.scene_config = config.scene
         self.num_envs = self.sim_config.scene.num_envs
         self.env_spacing = self.sim_config.scene.env_spacing
-        self.device = self.sim_config.get("device", "cpu")
+        self.device = self.sim_config.get("device", DEFAULT_SIM_DEVICE)
         self.dt = self.sim_config.dt
 
         # RobotManager must be created before BaseEnv.__init__ because it
@@ -161,6 +161,8 @@ class TaskEnv(BaseEnv):
         self.robot_manager.control_robot(meta_control_list=meta_control_list)
 
     def close(self):
+        if self.sim is None:
+            return
         if self.placement_monitor is not None:
             self.placement_monitor.stop()
         if self.contact_monitor is not None:

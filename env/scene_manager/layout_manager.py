@@ -8,7 +8,6 @@ import random
 import re
 from typing import Any, List, Literal
 
-from isaacsim.core.utils.prims import is_prim_path_valid
 import numpy as np
 from omegaconf import DictConfig, OmegaConf, open_dict
 from shapely.geometry import box
@@ -16,6 +15,7 @@ import torch
 import transforms3d as t3d
 
 from env.global_configs import *
+from env.scene_manager.objects.sim_api import is_prim_path_valid
 from env.seeding import seed_everywhere
 from utils.cluttered_generator import ClutteredGenerator
 from utils.load_file import *
@@ -389,7 +389,7 @@ class LayoutManager:
             deep_resolve_paths(visual_cfg)
             visual_cfg = OmegaConf.to_container(visual_cfg, resolve=True)
         color_list = visual_cfg.get("color", None)
-        if color_list is not None and isinstance(color_list[0], (int, float)):
+        if color_list is not None and isinstance(color_list[0], int | float):
             color_list = [color_list]
         visual_material_usd_folder = None
         visual_material_mdl_folder = None

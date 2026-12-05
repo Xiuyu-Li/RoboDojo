@@ -5,23 +5,22 @@ from pathlib import Path
 import random
 from typing import Dict, List
 
-from isaacsim.core.api.materials import PreviewSurface
-from isaacsim.core.prims import SingleGeometryPrim
-import isaacsim.core.utils.prims as prims_utils
-from isaacsim.core.utils.prims import (
-    get_prim_at_path,
-    is_prim_path_valid,
-)
-from isaacsim.core.utils.stage import get_current_stage
-from isaacsim.core.utils.string import find_unique_string_name
-from isaacsim.replicator.behavior.utils.scene_utils import create_mdl_material
+from isaacsim.core.experimental.prims import GeomPrim
 import numpy as np
 from omegaconf import DictConfig
-import omni.kit.commands
 from pxr import Gf, Sdf, UsdGeom, UsdShade
 
 from env.global_configs import *
 from env.scene_manager.objects.physics_material import PhysicsMaterial
+from env.scene_manager.objects.sim_api import (
+    bind_physics_material,
+    bind_visual_material,
+    create_mdl_material,
+    create_preview_surface,
+    get_current_stage,
+    get_prim_at_path,
+    unique_prim_path,
+)
 
 
 def resolve_mdl_paths(mdl_path_or_folder: str) -> List[str]:
@@ -147,10 +146,7 @@ class Ground:
     def create(self):
         """Create the ground plane in the USD stage."""
         # Prepare physics material
-        physics_material_path = find_unique_string_name(
-            initial_name=f"{self.prim_path}/physics_material",
-            is_unique_fn=lambda x: not is_prim_path_valid(x),
-        )
+        physics_material_path = unique_prim_path(f"{self.prim_path}/physics_material")
         physics_material = PhysicsMaterial(
             prim_path=physics_material_path,
             config=self.physics_material_config,
@@ -284,22 +280,18 @@ class Ground:
         # Set position
         mesh_prim.AddTranslateOp().Set(position)
 
-        # Wrap with SingleGeometryPrim
+        # Wrap with the public Sim geometry prim.
 
-        self.geometry_prim = SingleGeometryPrim(
-            prim_path=self.prim_path,
-            name="ground_cube",
-            collision=True,
-        )
+        self.geometry_prim = GeomPrim(self.prim_path, apply_collision_apis=True)
         # Apply physics material
         if physics_material is not None:
-            self.geometry_prim.apply_physics_material(physics_material)
+            bind_physics_material(self.prim_path, physics_material._prim_path)
 
         # Set collision approximation to none (use mesh as-is)
-        self.geometry_prim.set_collision_approximation("none")
+        self.geometry_prim.set_collision_approximations(["none"])
 
     def _create_plane_ground(self, physics_material: PhysicsMaterial):
-        """Create ground using a Plane (mesh) primitive wrapped with SingleGeometryPrim.
+        """Create a Plane mesh with collision and physics material.
 
         Args:
             physics_material: Physics material to apply
@@ -374,19 +366,15 @@ class Ground:
             ]
         )
 
-        # Wrap with SingleGeometryPrim
-        self.geometry_prim = SingleGeometryPrim(
-            prim_path=self.prim_path,
-            name="ground_plane",
-            collision=True,
-        )
+        # Wrap with the public Sim geometry prim.
+        self.geometry_prim = GeomPrim(self.prim_path, apply_collision_apis=True)
 
         # Apply physics material
         if physics_material is not None:
-            self.geometry_prim.apply_physics_material(physics_material)
+            bind_physics_material(self.prim_path, physics_material._prim_path)
 
         # Set collision approximation to none (use mesh as-is)
-        self.geometry_prim.set_collision_approximation("none")
+        self.geometry_prim.set_collision_approximations(["none"])
 
     def initialize(self):
         """Initialize the ground with the configuration after the first scene reload."""
@@ -443,34 +431,14 @@ class Ground:
 
         # Create unique material path under ground's Looks
         looks_path = f"{self.prim_path}/Looks"
-        material_path = find_unique_string_name(
-            initial_name=f"{looks_path}/mdl_material",
-            is_unique_fn=lambda x: not is_prim_path_valid(x),
-        )
+        material_path = unique_prim_path(f"{looks_path}/mdl_material")
         # Use create_mdl_material to create the material (MDL material is already complete)
         try:
             # Create the MDL material
             create_mdl_material(mdl_path, mdl_name, material_path)
             self.current_material_path = material_path
-            self.current_visual_material = PreviewSurface(material_path)
-
-            # Bind material to the ground prim
-            omni.kit.commands.execute(
-                "BindMaterialCommand",
-                prim_path=self.prim_path,
-                material_path=material_path,
-                strength=UsdShade.Tokens.strongerThanDescendants,
-            )
-
-            children_prims = prims_utils.get_prim_children(self.geometry_prim.prim)
-            for prim in children_prims:
-                if prim.GetTypeName() in ["Mesh", "GeomSubset"]:
-                    omni.kit.commands.execute(
-                        "BindMaterialCommand",
-                        prim_path=prim.GetPath(),
-                        material_path=material_path,
-                        strength=UsdShade.Tokens.strongerThanDescendants,
-                    )
+            self.current_visual_material = UsdShade.Material(get_prim_at_path(material_path))
+            bind_visual_material(self.prim_path, material_path)
 
         except Exception as e:
             print(f"Warning: Failed to apply MDL material: {e}")
@@ -491,25 +459,21 @@ class Ground:
         color = material_config.get("color", self.base_color)
 
         # Create unique material path
-        material_path = find_unique_string_name(
-            initial_name=f"{self.prim_path}/Looks/color_material",
-            is_unique_fn=lambda x: not is_prim_path_valid(x),
-        )
+        material_path = unique_prim_path(f"{self.prim_path}/Looks/color_material")
 
         # Check if material already exists
         material_prim = get_prim_at_path(material_path)
 
         if not material_prim:
             # Create new PreviewSurface material
-            material = PreviewSurface(prim_path=material_path, color=np.array(color, dtype=np.float32))
+            material = create_preview_surface(material_path, color)
         else:
             # Update existing material color
-            material = PreviewSurface(prim_path=material_path)
-            material.set_color(np.array(color, dtype=np.float32))
+            material = create_preview_surface(material_path, color)
 
         # Bind material using geometry_prim's apply_visual_material (like cuboid.py)
         try:
-            self.geometry_prim.apply_visual_material(material)
+            self.geometry_prim.apply_visual_materials(material)
         except Exception as e:
             print(f"Warning: Failed to apply visual material: {e}")
 
