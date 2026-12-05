@@ -3,17 +3,19 @@ import importlib
 import json
 import os
 
-from isaaclab.app import AppLauncher
+from isaaclab.app import add_launcher_args, launch_simulation
+from isaaclab_physx.physics import PhysxCfg
+from omegaconf import OmegaConf
 
+from env.global_configs import BENCHMARK, ENV_CONFIG_PATH, ROOT_DIR
 from src.eval_client.path_utils import make_run_id, safe_path_component
-from src.eval_client.recovery import (
-    MAX_INPROC_RESTARTS,
-    exit_for_shell_restart,
-    restart_or_exit,
-)
+from src.eval_client.recovery import exit_for_shell_restart, restart_or_exit
+from utils.cluttered_generator import UnStableError
+from utils.load_file import load_yaml
+from utils.pipeline_utils import process_config, process_randomization, resolve_random_task_num_envs
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--task_name", type=str)
+parser.add_argument("--task_name", required=True)
 parser.add_argument("--num_envs", type=int, default=1, help="Number of environments to spawn.")
 parser.add_argument(
     "--env_cfg_type",
@@ -63,36 +65,20 @@ parser.add_argument(
 
 parser.add_argument("--seed", type=int, required=True, help="policy seed for eval")
 
-AppLauncher.add_app_launcher_args(parser)
-args_cli = parser.parse_args()
-
-# Safe to import before AppLauncher: env is a namespace package (no __init__)
-# and GLOBAL_CONFIGS only imports os, so this pulls in no app-dependent code.
-from env.global_configs import BENCHMARK, ROOT_DIR
+parser.add_argument("--headless", action="store_true", help="Run without a viewport")
+# Pinned XPolicyLab adapters still pass this flag when launching the client directly.
+parser.add_argument("--enable_cameras", action="store_true", default=True, help=argparse.SUPPRESS)
+add_launcher_args(parser)
 
 task_registry = importlib.import_module(f"task.{BENCHMARK}.task_registry")
-
-if args_cli.headless:
-    args_cli.video = True
-
-
-class PhysXBrokenError(Exception):
-    pass
-
-
-class PhysXFatalError(Exception):
-    pass
-
-
-def get_monitor():
-    return None
+BENCHMARK_PATH = os.path.join(ROOT_DIR, "task", BENCHMARK)
 
 
 def _physx_monitor_needed(task_name) -> bool:
     """Enable the PhysX log monitor only for tasks whose Config declares a
     non-empty `Articulation` section (those bodies trigger the PhysX
     "Invalid PhysX transform" / CUDA failures we recover from). Read with a
-    lightweight yaml load before AppLauncher; any failure falls back to
+    lightweight YAML load before Kit; any failure falls back to
     enabled (fail-safe).
     """
     cfg_path = task_registry.task_config_path(os.path.join(ROOT_DIR, "task", BENCHMARK, "config"), task_name)
@@ -104,47 +90,6 @@ def _physx_monitor_needed(task_name) -> bool:
         return bool(cfg.get("Articulation"))
     except Exception:
         return True
-
-
-# Fix the run id for this entire eval invocation (across all in-process
-# os.execv self-restarts and bash-level retries). When eval_policy.sh
-# launches us it exports ROBODOJO_RUN_ID up-front; if a developer runs
-# main.py directly we generate one here and propagate it via the
-# environment so subsequent execv calls see the same value.
-if not os.environ.get("ROBODOJO_RUN_ID"):
-    os.environ["ROBODOJO_RUN_ID"] = make_run_id()
-os.environ["ROBODOJO_RUN_ID"] = safe_path_component(os.environ["ROBODOJO_RUN_ID"], "ROBODOJO_RUN_ID")
-
-enable_monitor = _physx_monitor_needed(args_cli.task_name)
-print(f"[main] PhysX monitor enabled={enable_monitor} (task={args_cli.task_name})")
-if enable_monitor:
-    # Start before AppLauncher so Kit inherits the redirected stdout/stderr fds.
-    from src.eval_client.physx_warning_monitor import (
-        PhysXBrokenError,
-        PhysXFatalError,
-        get_monitor,
-    )
-
-    get_monitor().start(enabled=True)
-
-# Camera frames must not lag physics: make each Kit update wait for its frame.
-from env.camera_manager.capture.render_sync import add_zero_delay_kit_args
-
-add_zero_delay_kit_args(args_cli)
-
-# launch omniverse app
-app_launcher = AppLauncher(args_cli)
-simulation_app = app_launcher.app
-
-from omegaconf import OmegaConf
-
-from env.global_configs import *
-from src.eval_client.eval_env import create_eval_env
-from utils.cluttered_generator import UnStableError
-from utils.load_file import load_yaml
-from utils.pipeline_utils import *
-
-BENCHMARK_PATH = os.path.join(ROOT_DIR, "task", BENCHMARK)
 
 
 def _eval_batch_from_deploy(policy_name):
@@ -223,24 +168,6 @@ def _close_model_client(env):
         print(f"[main] failed to close model client: {e}")
 
 
-def _restart_or_exit(env, *recovery_args):
-    """Compatibility wrapper around the simulator-independent recovery helper.
-
-    The current entry point passes ``(env, fatal_msg)``.  The former private
-    helper accepted a now-unused ``simulation_app`` between those arguments,
-    so accepting both forms keeps integrations that call it directly working
-    while ensuring fatal recovery never closes Kit first.
-    """
-
-    if len(recovery_args) == 1:
-        fatal_msg = recovery_args[0]
-    elif len(recovery_args) == 2:
-        _, fatal_msg = recovery_args
-    else:
-        raise TypeError("_restart_or_exit() expects env and fatal message")
-    restart_or_exit(env, fatal_msg, max_restarts=MAX_INPROC_RESTARTS)
-
-
 FATAL_INFRA_EXCEPTIONS = (
     ImportError,
     ConnectionError,
@@ -252,23 +179,51 @@ FATAL_INFRA_EXCEPTIONS = (
 
 
 def _is_fatal_infra_error(exc: Exception) -> bool:
-    if isinstance(exc, FATAL_INFRA_EXCEPTIONS):
+    from torch import AcceleratorError
+
+    if isinstance(exc, (*FATAL_INFRA_EXCEPTIONS, AcceleratorError)):
         return True
     return any(
         cls.__module__.startswith("websockets") and cls.__name__ == "WebSocketException" for cls in type(exc).__mro__
     )
 
 
-def _exit_for_shell_restart(env, fatal_msg):
-    """Compatibility wrapper that leaves shell-level recovery to the script."""
-
-    exit_for_shell_restart(env, fatal_msg)
-
-
 def main():
-    """Assemble the env config, build the eval env, and run the eval loop with
-    PhysX crash/resume recovery until the requested episode count is reached.
-    """
+    args_cli = parser.parse_args()
+    config_path = task_registry.task_config_path(os.path.join(BENCHMARK_PATH, "config"), args_cli.task_name)
+    if not args_cli.task_name.isidentifier() or not config_path.is_file():
+        parser.error(f"unknown task {args_cli.task_name!r}")
+    if reason := task_registry.unsupported_reason(config_path):
+        parser.error(f"{args_cli.task_name}: {reason}")
+    if not os.environ.get("ROBODOJO_RUN_ID"):
+        os.environ["ROBODOJO_RUN_ID"] = make_run_id()
+    os.environ["ROBODOJO_RUN_ID"] = safe_path_component(os.environ["ROBODOJO_RUN_ID"], "ROBODOJO_RUN_ID")
+
+    from src.eval_client.physx_warning_monitor import get_monitor
+
+    enable_monitor = _physx_monitor_needed(args_cli.task_name)
+    print(f"[main] PhysX monitor enabled={enable_monitor} (task={args_cli.task_name})")
+    if enable_monitor:
+        get_monitor().start(enabled=True)
+    try:
+        # Enable Lab's offscreen render pump for RoboDojo's direct camera render products.
+        args_cli.video = True
+        args_cli.kit_args = (
+            f"{args_cli.kit_args} --enable isaacsim.sensors.experimental.rtx --enable isaacsim.core.nodes"
+        ).strip()
+        with launch_simulation(PhysxCfg(), args_cli):
+            run_evaluation(args_cli, enable_monitor)
+    finally:
+        if enable_monitor:
+            get_monitor().shutdown()
+
+
+def run_evaluation(args_cli, enable_monitor):
+    from omni.kit.app import get_app
+
+    from src.eval_client.eval_env import create_eval_env
+    from src.eval_client.physx_warning_monitor import PhysXBrokenError, PhysXFatalError, get_monitor
+
     task_name = args_cli.task_name
     num_envs = args_cli.num_envs
     eval_cfg_name = args_cli.env_cfg_type
@@ -352,9 +307,10 @@ def main():
     )
 
     env_cfg.sim.seed = [0 for _ in range(num_envs)]
+    env_cfg.sim.device = args_cli.device
     run_id = os.environ["ROBODOJO_RUN_ID"]
     resume_state = _load_resume_manifest(eval_cfg, run_id)
-    env = create_eval_env(env_cfg, simulation_app, resume_state=resume_state)
+    env = create_eval_env(env_cfg, get_app(), resume_state=resume_state)
     eval_time = env.success_nums + env.fail_nums
     if eval_time >= eval_num:
         # Already complete on resume - nothing left to do.
@@ -377,8 +333,8 @@ def main():
             if not enable_monitor:
                 raise
             if get_monitor().requires_shell_restart():
-                _exit_for_shell_restart(env, str(e))
-            _restart_or_exit(env, str(e))
+                exit_for_shell_restart(env, str(e))
+            restart_or_exit(env, str(e))
 
         except PhysXBrokenError as e:
             # Monitor caught the warning in time. Abandon broken-env seeds and
@@ -405,8 +361,8 @@ def main():
             if enable_monitor and get_monitor().is_fatal():
                 fatal_msg = get_monitor().get_fatal_message() or str(e)
                 if get_monitor().requires_shell_restart():
-                    _exit_for_shell_restart(env, fatal_msg)
-                _restart_or_exit(env, fatal_msg)
+                    exit_for_shell_restart(env, fatal_msg)
+                restart_or_exit(env, fatal_msg)
             active_env_slots = set(getattr(env, "current_env_seed_map", {}).keys())
             bad = {i for i in get_monitor().get_broken_envs() if i in active_env_slots} if enable_monitor else set()
             if bad:
@@ -484,14 +440,9 @@ def main():
             print("No more seeds to run, exiting.")
             break
 
-        env.close()
-
     _close_model_client(env)
     env.close()
     _delete_resume_manifest(env)
-    if enable_monitor:
-        get_monitor().shutdown()
-    simulation_app.close()
 
 
 if __name__ == "__main__":

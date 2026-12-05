@@ -1,24 +1,57 @@
-"""
-Tiled capture manager: initializes tiled render products and annotators for eval.
-"""
+"""Native tiled RTX camera capture for evaluation observations."""
 
 from copy import deepcopy
-from typing import List
+import math
+from typing import Any, List
 
-from isaacsim.sensors.camera import Camera
+from isaacsim.core.simulation_manager import SimulationManager
+from isaacsim.sensors.experimental.rtx import RtxCamera, TiledCameraSensor
 from omegaconf import DictConfig, OmegaConf
-from omni.replicator.core.scripts.annotators import Annotator
+import omni.replicator.core as rep
 import torch
+import warp as wp
 
 from env.camera_manager.camera_manager import CameraManager
-from env.camera_manager.capture.camera_view import CameraView
 from env.environment.isaac.isaac_rl_env import IsaacRLEnv
+
+# Keep the public annotator names and capture-buffer layout used by ObsManager.
+# Native "rgba" supplies the four channels that the previous RGB capture exposed.
+NATIVE_ANNOTATOR_NAMES = {
+    "rgb": "rgba",
+    "rgba": "rgba",
+    "depth": "distance_to_image_plane",
+    "distance_to_image_plane": "distance_to_image_plane",
+    "distance_to_camera": "distance_to_camera",
+    "normals": "normals",
+    "motion_vectors": "motion_vectors",
+    "semantic_segmentation": "semantic_segmentation",
+    "instance_segmentation": "instance_segmentation",
+    "instance_segmentation_fast": "instance_segmentation",
+    "instance_id_segmentation": "instance_id_segmentation",
+    "instance_id_segmentation_fast": "instance_id_segmentation",
+}
+
+ANNOTATOR_SPEC = {
+    "rgb": {"channels": 4, "dtype": wp.uint8},
+    "rgba": {"channels": 4, "dtype": wp.uint8},
+    "depth": {"channels": 1, "dtype": wp.float32},
+    "distance_to_image_plane": {"channels": 1, "dtype": wp.float32},
+    "distance_to_camera": {"channels": 1, "dtype": wp.float32},
+    "normals": {"channels": 3, "dtype": wp.float32},
+    "motion_vectors": {"channels": 2, "dtype": wp.float32},
+    "semantic_segmentation": {"channels": 1, "dtype": wp.uint32},
+    "instance_segmentation": {"channels": 1, "dtype": wp.uint32},
+    "instance_segmentation_fast": {"channels": 1, "dtype": wp.uint32},
+    "instance_id_segmentation": {"channels": 1, "dtype": wp.uint32},
+    "instance_id_segmentation_fast": {"channels": 1, "dtype": wp.uint32},
+}
+
+FRAME_TIME_ANNOTATOR = "IsaacReadSimulationTime"
+TIME_TOLERANCE_SECONDS = 1e-9
 
 
 class TiledCaptureManager:
-    """
-    Manages tiled camera capture: initializes cameras, render products, and annotators, and handles video recording.
-    """
+    """Own native tiled sensors and preserve the historical capture payload layout."""
 
     def __init__(
         self,
@@ -32,39 +65,103 @@ class TiledCaptureManager:
         self.camera_manager = camera_manager
         self.num_envs = num_envs
         self.device = device
-        self.tiled_render_products: List[str] = []  # all the render products
-        self.annotator: List[
-            List[List[Annotator]]
-        ] = []  # Defines the types and devices of annotator. See yaml for camera for more detail
-        self.annotator_type: List[List[List[str]]] = []
+        self.tiled_render_products: List[Any] = []
+        self.annotator: List[List[List[Any]]] = []
+        self.annotator_type: List[List[str]] = []
         self.annotator_device: List[List[List[str]]] = []
-        self.cameras: List[List[Camera]] = camera_manager.cameras
+        self.cameras: List[List[RtxCamera]] = camera_manager.cameras
         self.camera_names: List[List[str]] = camera_manager.camera_names
-        self.tiled_cameras: List[CameraView] = []
+        self.tiled_cameras: List[TiledCameraSensor] = []
         self.camera_prim_paths: List[List[str]] = []
-        # Pre-allocated output buffers for each camera and annotator to reduce memory allocation
-        # Format: {cam_id: {annotator_name: wp.array}}
-        self._output_buffers: dict = {}
+        self._output_buffers: dict[int, dict[str, wp.array]] = {}
+        self._camera_generation = -1
+        self._frame_time_annotators: List[Any] = []
+        self._tick_periods: List[float] = []
+        self._last_frame_times: List[float | None] = []
+        self._cached_frames: dict[int, dict[str, tuple[Any, dict]]] = {}
+        self._cached_frame_simulation_time: float | None = None
 
     def initialize(self, sim: IsaacRLEnv):
-        """
-        Initialize the capture manager.
-        This method should be called before the simulation context is created.
-        """
+        """Bind the simulation before the first reset creates native sensors."""
         self.cameras = self.camera_manager.cameras
         self.camera_names = self.camera_manager.camera_names
         self.num_cams = len(self.cameras[0])
         self.sim = sim
 
+    def _clear_cached_frames(self) -> None:
+        self._cached_frames = {}
+        self._cached_frame_simulation_time = None
+
+    @staticmethod
+    def _tick_is_due(previous_frame_time: float, simulation_time: float, tick_period: float) -> bool:
+        elapsed = simulation_time - previous_frame_time
+        if tick_period == 0.0:
+            return elapsed > TIME_TOLERANCE_SECONDS
+        return elapsed >= tick_period - TIME_TOLERANCE_SECONDS
+
+    def _read_frame_time(self, cam_id: int) -> float | None:
+        data = self._frame_time_annotators[cam_id].get_data()
+        if not data or "simulationTime" not in data:
+            return None
+        try:
+            frame_time = float(data["simulationTime"])
+        except (TypeError, ValueError) as error:
+            raise RuntimeError(
+                f"Native camera {self.camera_names[0][cam_id]} returned an invalid render timestamp"
+            ) from error
+        if not math.isfinite(frame_time):
+            raise RuntimeError(f"Native camera {self.camera_names[0][cam_id]} returned a non-finite render timestamp")
+        return frame_time
+
+    def _frame_is_current(self, cam_id: int, frame_time: float, simulation_time: float) -> bool:
+        """Accept the latest scheduled frame, requiring a new timestamp when a tick is due."""
+        previous_frame_time = self._last_frame_times[cam_id]
+        if previous_frame_time is None:
+            return True
+        camera_name = self.camera_names[0][cam_id]
+        if frame_time < previous_frame_time - TIME_TOLERANCE_SECONDS:
+            raise RuntimeError(
+                f"Native camera {camera_name} render timestamp regressed from "
+                f"{previous_frame_time} to {frame_time}; recreate the render product before capturing"
+            )
+        due = self._tick_is_due(previous_frame_time, simulation_time, self._tick_periods[cam_id])
+        return not due or frame_time > previous_frame_time + TIME_TOLERANCE_SECONDS
+
+    def _prepare_data(self) -> bool:
+        """Fetch a stable payload and reject stale frames when a native camera tick is due."""
+        self._clear_cached_frames()
+        simulation_time = float(SimulationManager.get_simulation_time())
+        frames = {}
+        frame_times = []
+        for cam_id, tiled_camera in enumerate(self.tiled_cameras):
+            frame_time_before = self._read_frame_time(cam_id)
+            if frame_time_before is None:
+                return False
+            frames[cam_id] = {}
+            for annotator_name in self.annotator_type[cam_id]:
+                out, info = tiled_camera.get_data(
+                    NATIVE_ANNOTATOR_NAMES[annotator_name],
+                    out=self._output_buffers[cam_id][annotator_name],
+                )
+                if out is None:
+                    return False
+                frames[cam_id][annotator_name] = (out, info)
+            frame_time_after = self._read_frame_time(cam_id)
+            if frame_time_after is None or frame_time_after != frame_time_before:
+                return False
+            if not self._frame_is_current(cam_id, frame_time_after, simulation_time):
+                return False
+            frame_times.append(frame_time_after)
+        self._cached_frames = frames
+        self._cached_frame_simulation_time = simulation_time
+        self._last_frame_times = frame_times
+        return True
+
     def _clear_tiled_cameras(self):
-        """Release render products and annotators before rebuilding capture."""
-        for tiled_camera in self.tiled_cameras:
-            if tiled_camera is None:
-                continue
-            try:
-                tiled_camera._clean_up_tiled_sensor()
-            except Exception:
-                pass
+        """Release native annotators, callbacks, and render products before rebuilding."""
+        for frame_time_annotator in self._frame_time_annotators:
+            frame_time_annotator.detach()
+        self._frame_time_annotators.clear()
         self.tiled_cameras.clear()
         self.tiled_render_products.clear()
         self.annotator.clear()
@@ -72,154 +169,143 @@ class TiledCaptureManager:
         self.annotator_device.clear()
         self._output_buffers.clear()
         self.camera_prim_paths.clear()
+        self._camera_generation = -1
+        self._tick_periods.clear()
+        self._last_frame_times.clear()
+        self._clear_cached_frames()
 
     def init_cameras(self):
-        """
-        Initialize cameras based on the configuration.
-        1. Initialize the cameras
-        2. Get all render_product control
-        3. Attach Annotator
-        """
+        """Create one native tiled sensor per camera type across all environments."""
         self.cameras = self.camera_manager.cameras
         self.camera_names = self.camera_manager.camera_names
         self.num_cams = len(self.cameras[0])
         self._clear_tiled_cameras()
         for env_id in range(self.num_envs):
-            self.camera_prim_paths.append([])
-            for camera in self.cameras[env_id]:
-                self.camera_prim_paths[env_id].append(camera.prim_path)
+            self.camera_prim_paths.append([camera.paths[0] for camera in self.cameras[env_id]])
 
-        for cam_id in range(self.num_cams):
+        for _ in range(self.num_cams):
             self.annotator.append([])
             self.annotator_type.append([])
             self.annotator_device.append([])
 
         config = OmegaConf.to_container(self.config, resolve=True)
-        if "colorize_depth" in config:
-            self.colorize_depth = config["colorize_depth"]
-            config.pop("colorize_depth")
-        if "default_frequency" in config:
-            config.pop("default_frequency")
-
+        config.pop("colorize_depth", None)
+        config.pop("default_frequency", None)
         self.config = OmegaConf.create(config)
-        annotator_config = OmegaConf.to_container(self.config.annotator, resolve=True)
-        if annotator_config is None:
-            print("[TiledCaptureManager] No annotator enabled in config. Please check your config file.")
-            return
-        for cam_id, camera_name in enumerate(self.camera_names[0]):
-            if camera_name in annotator_config:
-                capture_config = annotator_config[camera_name]
-            else:
-                capture_config = annotator_config.get("common", None)  # check if there is common annotator config
+        annotator_config = OmegaConf.to_container(self.config.annotator, resolve=True) or {}
 
+        for cam_id, camera_name in enumerate(self.camera_names[0]):
+            capture_config = annotator_config.get(camera_name, annotator_config.get("common"))
+            if capture_config is None:
+                capture_config = {"enabled": False}
             if capture_config.get("enabled", False):
                 annotators = deepcopy(capture_config)
                 annotators.pop("enabled")
-                for annotator_name, annotator_setting in annotators.items():
-                    type_annotator = annotator_setting["type"]
-                    self.annotator_type[cam_id].append(type_annotator)
-            prim_paths_by_cam_id = [row[cam_id] for row in self.camera_prim_paths]
+                for annotator_setting in annotators.values():
+                    annotator_name = annotator_setting["type"]
+                    if annotator_name not in NATIVE_ANNOTATOR_NAMES:
+                        raise ValueError(f"Unsupported native camera annotator: {annotator_name}")
+                    self.annotator_type[cam_id].append(annotator_name)
 
-            camera_resolution = self.cameras[0][cam_id]._resolution
-            height, width = camera_resolution[1], camera_resolution[0]
-            tiled_camera = CameraView(
-                prim_paths_by_cam_id,
-                camera_resolution=[width, height],
-                output_annotators=self.annotator_type[cam_id],
+            prim_paths = [row[cam_id] for row in self.camera_prim_paths]
+            width, height = self.camera_manager.camera_resolutions[0][cam_id]
+            native_annotators = list(
+                dict.fromkeys(NATIVE_ANNOTATOR_NAMES[name] for name in self.annotator_type[cam_id])
+            )
+            tiled_camera = TiledCameraSensor(
+                prim_paths,
+                resolution=(height, width),
+                annotators=native_annotators,
             )
             self.tiled_cameras.append(tiled_camera)
-            self.tiled_render_products.append(tiled_camera._render_product)
-
-            # Pre-allocate output buffers for this camera's annotators
+            self.tiled_render_products.append(tiled_camera.render_product)
+            frame_time_annotator = rep.AnnotatorRegistry.get_annotator(
+                FRAME_TIME_ANNOTATOR,
+                init_params={"resetOnStop": True},
+            )
+            frame_time_annotator.attach([str(tiled_camera.render_product.GetPath())])
+            self._frame_time_annotators.append(frame_time_annotator)
+            tick_rate_attribute = tiled_camera.authoring_object.prims[0].GetAttribute("omni:sensor:tickRate")
+            tick_rate = float(tick_rate_attribute.Get())
+            self._tick_periods.append(1.0 / tick_rate if tick_rate > 0.0 else 0.0)
+            self._last_frame_times.append(None)
             self._output_buffers[cam_id] = {}
 
             for annotator_name in self.annotator_type[cam_id]:
-                from env.camera_manager.capture.camera_view import ANNOTATOR_SPEC
+                spec = ANNOTATOR_SPEC[annotator_name]
+                shape = (self.num_envs, height, width, spec["channels"])
+                self._output_buffers[cam_id][annotator_name] = wp.zeros(
+                    shape,
+                    dtype=spec["dtype"],
+                    device="cuda:0",
+                )
+        self._camera_generation = self.camera_manager.generation
 
-                spec = ANNOTATOR_SPEC.get(annotator_name)
-                if spec is None:
-                    continue
+    def step(self, env_ids: List[int] = None, cam_ids: List[int] = None) -> List[List[List[Any]]]:
+        """Fetch selected frames as ``data[cam_id][annotator_name][env_id]``.
 
-                channels = spec["channels"]
-                shape = (self.num_envs, height, width, channels)
-
-                # Pre-allocate warp array on CUDA to reuse memory
-                import warp as wp
-
-                self._output_buffers[cam_id][annotator_name] = wp.zeros(shape, dtype=spec["dtype"], device="cuda:0")
-
-    def step(self, env_ids: List[int] = None, cam_ids: List[int] = None) -> List[List[List[any]]]:
+        Each environment entry remains ``{"data": numpy_array, "info": dict}``.
+        Annotator metadata, including any timestamps or frame IDs, is forwarded unchanged.
         """
-        Step the annotator. When env_id and cam_id is given, use the given. Otherwise apply to all cameras.
-        Args:
-            env_ids: List[int] - list of environment IDs to process
-            cam_ids: List[int] - list of camera IDs to process
-        Returns:
-            List[List[List[Any]]] : returns the required data from annotators for required env_ids and cam_ids
-            Format: data[cam_id][annotator_name] = [env_0_data, env_1_data, ...]
-            where each env_i_data is {data: numpy_array, info: dict}
-        """
-
         if env_ids is None:
             env_ids = list(range(self.num_envs))
         if cam_ids is None:
             cam_ids = list(range(len(self.cameras[0])))
 
         data = []
+        simulation_time = float(SimulationManager.get_simulation_time())
+        cached_frames = self._cached_frames if self._cached_frame_simulation_time == simulation_time else None
+        if cached_frames is None:
+            if not self._prepare_data():
+                raise RuntimeError(
+                    "Native camera capture has no complete fresh frame; render until all due camera ticks advance"
+                )
+            cached_frames = self._cached_frames
         for cam_id in cam_ids:
             cam_data = {}
-            annotator_names = self.annotator_type[cam_id]
-            for annotator_name in annotator_names:
-                pre_allocated_out = None
-                if cam_id in self._output_buffers and annotator_name in self._output_buffers[cam_id]:
-                    pre_allocated_out = self._output_buffers[cam_id][annotator_name]
+            for annotator_name in self.annotator_type[cam_id]:
+                out, info = cached_frames[cam_id][annotator_name]
 
-                out, info = self.tiled_cameras[cam_id].get_data(annotator_name, out=pre_allocated_out)
-
-                # Convert out to numpy if it's a warp array (only convert once, reuse buffer)
                 if hasattr(out, "numpy"):
                     out_np = out.numpy()
                 elif hasattr(out, "cpu"):
                     out_np = out.cpu().numpy()
                 else:
                     out_np = out
-
-                env_list = []
-                for env_id in env_ids:
-                    env_list.append({"data": out_np[env_id], "info": info})
-
-                cam_data[annotator_name] = env_list
+                cam_data[annotator_name] = [{"data": out_np[env_id], "info": info} for env_id in env_ids]
             data.append(cam_data)
+
+        self._clear_cached_frames()
         return data
 
     def _can_reuse_tiled_cameras(self) -> bool:
-        """Return whether existing tiled cameras match the current camera layout."""
+        """Return whether native sensors match the current camera generation and layout."""
         cameras = self.camera_manager.cameras
+        if self._camera_generation != self.camera_manager.generation:
+            return False
         if not self.tiled_cameras or not cameras or len(cameras) != self.num_envs:
             return False
         num_cams = len(cameras[0])
         if len(self.tiled_cameras) != num_cams:
             return False
-        expected_paths = [[camera.prim_path for camera in cameras[env_id]] for env_id in range(self.num_envs)]
+        expected_paths = [[camera.paths[0] for camera in cameras[env_id]] for env_id in range(self.num_envs)]
         if expected_paths != self.camera_prim_paths:
             return False
         for cam_id, tiled_camera in enumerate(self.tiled_cameras):
-            if tiled_camera is None or getattr(tiled_camera, "_render_product", None) is None:
+            width, height = self.camera_manager.camera_resolutions[0][cam_id]
+            if tuple(tiled_camera.resolution) != (height, width):
                 return False
-            camera_resolution = cameras[0][cam_id]._resolution
-            height, width = camera_resolution[1], camera_resolution[0]
-            if list(getattr(tiled_camera, "camera_resolution", ())) != [width, height]:
+            try:
+                if not tiled_camera.authoring_object.valid:
+                    return False
+                tiled_camera.render_product.GetPath()
+            except Exception:
                 return False
         return True
 
-    def reset(
-        self,
-    ):
-        """
-        Soft Reset do not need to reset the replicator writer and camera.
-        Only Hard Reset need which means if we reset simulation backend we need to initialize camera again
-        Since Render product change, we also need to attch a new writer maybe
-        """
+    def reset(self):
+        """Reuse live sensors on soft reset and rebuild invalid ones after a scene reset."""
+        self._clear_cached_frames()
         if self._can_reuse_tiled_cameras():
             self.cameras = self.camera_manager.cameras
             self.camera_names = self.camera_manager.camera_names
@@ -227,12 +313,8 @@ class TiledCaptureManager:
         self.init_cameras()
 
     def destroy(self):
-        """
-        Destroy the capture manager.
-        This function will be called when we close the environment.
-        """
-
+        """Release native render resources without mutating CameraManager's lists."""
         self._clear_tiled_cameras()
-        self.cameras.clear()
-        self.camera_names.clear()
+        self.cameras = []
+        self.camera_names = []
         self.sim = None
