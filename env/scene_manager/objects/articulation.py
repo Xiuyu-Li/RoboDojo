@@ -1,27 +1,30 @@
 import random
 
+from isaaclab.sim.schemas.schemas import create_world_fixed_joint
 from isaaclab.sim.utils import find_global_fixed_joint_prim
-from isaacsim.core.api.materials import PreviewSurface
-from isaacsim.core.prims import SingleArticulation
-from isaacsim.core.simulation_manager import SimulationManager
-import isaacsim.core.utils.prims as prims_utils
-from isaacsim.core.utils.prims import get_prim_at_path, is_prim_path_valid
-from isaacsim.core.utils.stage import add_reference_to_stage, get_current_stage
-from isaacsim.core.utils.string import find_unique_string_name
+from isaacsim.core.experimental.prims import Articulation
 import numpy as np
 from omegaconf import DictConfig
-import omni.kit.commands
-import omni.physx.scripts.utils as physx_utils
-import omni.usd
-from pxr import Gf, PhysxSchema, Usd, UsdGeom, UsdPhysics, UsdShade
+from pxr import Gf, Usd, UsdGeom, UsdPhysics
 import torch
+import warp as wp
+
+from env.scene_manager.objects.sim_api import (
+    add_reference_to_stage,
+    as_batch,
+    bind_visual_material,
+    create_preview_surface,
+    get_prim_at_path,
+    matrix_pose,
+    pose_matrix,
+    single_value,
+    to_numpy,
+    unique_prim_path,
+)
 
 
-class ArticulationObject(SingleArticulation):
-    """
-    ArticulationObject class that wraps the Isaac Sim SingleArticulation functionality.
-    This class inherits from the Isaac Sim SingleArticulation class and can be extended.
-    """
+class ArticulationObject:
+    """RoboDojo articulation backed by Sim 6.2's public ``Articulation``."""
 
     def __init__(
         self,
@@ -47,7 +50,9 @@ class ArticulationObject(SingleArticulation):
                 else f"Failed to find an existing prim at path {prim_path}"
             )
             raise RuntimeError(error_message)
-        self.stage = get_current_stage()
+        self.stage = prim.GetStage()
+        self.prim = prim
+        self.prim_path = prim_path
         self._current_color = None
         self._prim_path = prim_path
         prim_path_parts = prim_path.split("/")
@@ -78,12 +83,12 @@ class ArticulationObject(SingleArticulation):
             self.fix_root_link()
         self._configured_total_mass = self._read_configured_total_mass()
         self._apply_configured_mass_to_usd()
-        super().__init__(
-            prim_path=self._prim_path,
-            name=self.prim_name,
-            translation=self.default_pos,
-            orientation=self.default_ori,
-            scale=self.init_scale,
+        self._articulation = Articulation(
+            self._prim_path,
+            translations=as_batch(self.default_pos),
+            orientations=as_batch(self.default_ori),
+            scales=as_batch(self.init_scale),
+            reset_xform_op_properties=True,
         )
         self.color_material_path = None
         self._current_color = self.visual_cfg.get("color", None)
@@ -94,10 +99,7 @@ class ArticulationObject(SingleArticulation):
             if self.visual_usd_path:
                 self._apply_visual_material(self.visual_usd_path)
         visible = self.visual_cfg.get("visible", True)
-        if not visible:
-            imageable = UsdGeom.Imageable(self.prim)
-            if imageable:
-                imageable.MakeInvisible()
+        self._articulation.set_visibilities([visible])
 
     def _read_configured_total_mass(self):
         """Return the configured articulation mass when it is finite and positive."""
@@ -153,7 +155,7 @@ class ArticulationObject(SingleArticulation):
             self.set_angular_velocity(torch.tensor(self._default_angular_velocity))
 
     def fix_root_link(self):
-        stage = get_current_stage()
+        stage = self.stage
         articulation_prim = stage.GetPrimAtPath(self._prim_path)
         if not UsdPhysics.ArticulationRootAPI(articulation_prim):
             return
@@ -172,60 +174,25 @@ class ArticulationObject(SingleArticulation):
             return
         target_prim = children[children_id]
         target_prim_path = target_prim.GetPath().pathString
-        existing_fixed_joint_prim = find_global_fixed_joint_prim(target_prim_path)
-        if existing_fixed_joint_prim is not None:
-            existing_fixed_joint_prim.GetJointEnabledAttr().Set(True)
-        else:
-            if not target_prim.HasAPI(UsdPhysics.RigidBodyAPI):
-                raise NotImplementedError(
-                    f"The articulation prim '{target_prim_path}' does not have the RigidBodyAPI applied. To create a fixed joint, we need to determine the first rigid body link in the articulation tree. However, this is not implemented yet."
-                )
-            physx_utils.createJoint(stage=stage, joint_type="Fixed", from_prim=None, to_prim=target_prim)
-            parent_prim = target_prim.GetParent()
-            UsdPhysics.ArticulationRootAPI.Apply(parent_prim)
-            PhysxSchema.PhysxArticulationAPI.Apply(parent_prim)
-            usd_articulation_api = UsdPhysics.ArticulationRootAPI(target_prim)
-            for attr_name in usd_articulation_api.GetSchemaAttributeNames():
-                attr = target_prim.GetAttribute(attr_name)
-                parent_prim.GetAttribute(attr_name).Set(attr.Get())
-            physx_articulation_api = PhysxSchema.PhysxArticulationAPI(target_prim)
-            for attr_name in physx_articulation_api.GetSchemaAttributeNames():
-                attr = target_prim.GetAttribute(attr_name)
-                parent_prim.GetAttribute(attr_name).Set(attr.Get())
-            target_prim.RemoveAPI(UsdPhysics.ArticulationRootAPI)
-            target_prim.RemoveAPI(PhysxSchema.PhysxArticulationAPI)
+        existing_joint = find_global_fixed_joint_prim(target_prim_path)
+        if existing_joint is not None:
+            existing_joint.GetJointEnabledAttr().Set(True)
+            return
+        create_world_fixed_joint(target_prim, stage)
 
     def _apply_color_material(self, color):
         """Creates or updates the PreviewSurface material with the specified color."""
         if self.color_material_path is None:
-            self.color_material_path = find_unique_string_name(
-                initial_name=f"{self.usd_prim_path}/Looks/color_material",
-                is_unique_fn=lambda x: not is_prim_path_valid(x),
-            )
-        material_prim = get_prim_at_path(self.color_material_path)
-        if not material_prim:
-            material = PreviewSurface(prim_path=self.color_material_path, color=torch.tensor(color))
-            omni.kit.commands.execute(
-                "BindMaterialCommand",
-                prim_path=self.prim.GetPath(),
-                material_path=self.color_material_path,
-                strength=UsdShade.Tokens.strongerThanDescendants,
-            )
-        else:
-            material = PreviewSurface(prim_path=self.color_material_path)
-            try:
-                material.set_color(np.array(color))
-            except Exception as e:
-                print(f"Error setting color for material {self.color_material_path}: {e}")
+            self.color_material_path = unique_prim_path(f"{self.usd_prim_path}/Looks/color_material")
+        create_preview_surface(self.color_material_path, color)
+        bind_visual_material(self._prim_path, self.color_material_path)
 
     def _apply_visual_material(self, material_path: str):
         """Applies a visual material from a USD file using the original logic."""
-        self.visual_material_path = find_unique_string_name(
-            self.usd_prim_path + "/visual_material", is_unique_fn=lambda x: not is_prim_path_valid(x)
-        )
-        add_reference_to_stage(usd_path=material_path, prim_path=self.visual_material_path)
-        visual_material_ref_prim = prims_utils.get_prim_at_path(self.visual_material_path)
-        material_children = prims_utils.get_prim_children(visual_material_ref_prim)
+        self.visual_material_path = unique_prim_path(self.usd_prim_path + "/visual_material")
+        add_reference_to_stage(material_path, self.visual_material_path)
+        visual_material_ref_prim = get_prim_at_path(self.visual_material_path)
+        material_children = list(visual_material_ref_prim.GetChildren())
         if not material_children:
             print(f"Warning: Material USD at {material_path} has no child prims to bind.")
             return
@@ -241,12 +208,7 @@ class ArticulationObject(SingleArticulation):
                 or child_prim.IsA(UsdGeom.Cylinder)
                 or child_prim.IsA(UsdGeom.Cone)
             ):
-                omni.kit.commands.execute(
-                    "BindMaterialCommand",
-                    prim_path=child_prim.GetPath(),
-                    material_path=material_prim_path_str,
-                    strength=UsdShade.Tokens.strongerThanDescendants,
-                )
+                bind_visual_material(child_prim.GetPath().pathString, material_prim_path_str)
 
     def _apply_physics_ratio_randomization(self, physics_config):
         """Apply ratio-based randomization to physics parameters.
@@ -265,7 +227,7 @@ class ArticulationObject(SingleArticulation):
         for param in physics_params_to_randomize:
             if param in modified_config and modified_config[param] is not None:
                 original_value = modified_config[param]
-                if isinstance(original_value, (int, float)):
+                if isinstance(original_value, int | float):
                     variation = original_value * (ratio - 1)
                     min_val = original_value - variation
                     max_val = original_value + variation
@@ -273,7 +235,7 @@ class ArticulationObject(SingleArticulation):
                 elif isinstance(original_value, list) and len(original_value) > 0:
                     randomized_list = []
                     for val in original_value:
-                        if isinstance(val, (int, float)):
+                        if isinstance(val, int | float):
                             variation = val * (ratio - 1)
                             min_val = val - variation
                             max_val = val + variation
@@ -284,11 +246,15 @@ class ArticulationObject(SingleArticulation):
         return modified_config
 
     def initialize(self):
-        self.physics_sim_view = SimulationManager.get_physics_sim_view()
-        super().initialize(physics_sim_view=self.physics_sim_view)
+        from isaaclab.sim import SimulationContext
+
+        self._physics_manager = SimulationContext.instance().physics_manager
+        physics_view = self._physics_manager.get_physics_sim_view()
+        self._link_transform_view = physics_view.create_articulation_view(self._articulation.paths[0])
         self._apply_configured_mass_to_runtime()
-        self.upper_joint_positions = self.dof_properties["upper"].copy()
-        self.lower_joint_positions = self.dof_properties["lower"].copy()
+        limits = to_numpy(self._link_transform_view.get_dof_limits().view(wp.float32)).reshape(1, -1, 2)
+        self.lower_joint_positions = limits[0, :, 0].copy()
+        self.upper_joint_positions = limits[0, :, 1].copy()
         if not getattr(self, "_initial_joints_captured", False):
             initial_positions = self.get_current_joint_positions()
             self.initial_joint_positions = (
@@ -310,41 +276,127 @@ class ArticulationObject(SingleArticulation):
                         self.upper_joint_positions,
                     ).copy()
             self._initial_joints_captured = True
-        self.app = omni.kit.app.get_app()
-        self.app.update()
+        self.handles_initialized = True
+
+    @property
+    def dof_names(self):
+        physics_view = getattr(self, "_link_transform_view", None)
+        if physics_view is not None:
+            return physics_view.shared_metatype.dof_names
+        return self._articulation.dof_names
+
+    def get_joint_positions(self):
+        physics_view = getattr(self, "_link_transform_view", None)
+        if physics_view is not None:
+            return single_value(physics_view.get_dof_positions())
+        return single_value(self._articulation.get_dof_positions())
+
+    def set_joint_positions(self, positions):
+        physics_view = getattr(self, "_link_transform_view", None)
+        if physics_view is not None:
+            values = physics_view.get_dof_positions()
+            native_positions = wp.to_torch(values)
+            native_positions[0] = torch.as_tensor(
+                positions, dtype=native_positions.dtype, device=native_positions.device
+            ).reshape(-1)
+            indices = self._index(values.device)
+            physics_view.set_dof_positions(values, indices)
+            # Match Articulation.set_dof_positions(): teleporting DOFs also sets their targets.
+            physics_view.set_dof_position_targets(values, indices)
+            self._physics_manager.invalidate_transforms(kinematics=True)
+            return
+        self._articulation.set_dof_positions(as_batch(positions))
+
+    @staticmethod
+    def _index(device):
+        return wp.zeros(1, dtype=wp.int32, device=device)
+
+    def _parent_transform(self):
+        return UsdGeom.XformCache(Usd.TimeCode.Default()).GetParentToWorldTransform(self.prim)
+
+    def get_local_pose(self):
+        physics_view = getattr(self, "_link_transform_view", None)
+        if physics_view is not None:
+            values = physics_view.get_root_transforms()
+            root_pose = to_numpy(values.view(wp.float32)).reshape(7)
+            world_pose = pose_matrix(root_pose[:3], root_pose[[6, 3, 4, 5]])
+            return matrix_pose(world_pose * self._parent_transform().GetInverse())
+        return tuple(single_value(value) for value in self._articulation.get_local_poses())
+
+    def set_local_pose(self, translation=None, orientation=None):
+        physics_view = getattr(self, "_link_transform_view", None)
+        if physics_view is not None:
+            if translation is None or orientation is None:
+                current_translation, current_orientation = self.get_local_pose()
+                translation = current_translation if translation is None else translation
+                orientation = current_orientation if orientation is None else orientation
+            world_pose = pose_matrix(translation, orientation) * self._parent_transform()
+            world_translation, world_orientation = matrix_pose(world_pose)
+            values = physics_view.get_root_transforms()
+            transforms = values.view(wp.float32).reshape((1, 7))
+            native_pose = wp.to_torch(transforms)
+            native_pose[0, :3] = torch.as_tensor(
+                world_translation, dtype=native_pose.dtype, device=native_pose.device
+            )
+            native_pose[0, 3:] = torch.as_tensor(
+                world_orientation[[1, 2, 3, 0]], dtype=native_pose.dtype, device=native_pose.device
+            )
+            physics_view.set_root_transforms(transforms, self._index(values.device))
+            self._physics_manager.invalidate_transforms(kinematics=True)
+            return
+        self._articulation.set_local_poses(
+            translations=None if translation is None else as_batch(translation),
+            orientations=None if orientation is None else as_batch(orientation),
+        )
+
+    def set_local_scale(self, scale):
+        self._articulation.set_local_scales(as_batch(scale))
+
+    def _set_native_root_velocity(self, velocity, offset):
+        physics_view = self._link_transform_view
+        values = physics_view.get_root_velocities()
+        velocities = values.view(wp.float32).reshape((1, 6))
+        native_velocity = wp.to_torch(velocities)
+        native_velocity[0, offset : offset + 3] = torch.as_tensor(
+            velocity, dtype=native_velocity.dtype, device=native_velocity.device
+        ).reshape(3)
+        physics_view.set_root_velocities(velocities, self._index(values.device))
+
+    def set_linear_velocity(self, velocity):
+        if getattr(self, "_link_transform_view", None) is not None:
+            self._set_native_root_velocity(velocity, 0)
+            return
+        self._articulation.set_velocities(linear_velocities=as_batch(velocity))
+
+    def set_angular_velocity(self, velocity):
+        if getattr(self, "_link_transform_view", None) is not None:
+            self._set_native_root_velocity(velocity, 3)
+            return
+        self._articulation.set_velocities(angular_velocities=as_batch(velocity))
 
     def _apply_configured_mass_to_runtime(self):
         """Apply and verify the metadata total mass after PhysX handles exist."""
         target_mass = self._configured_total_mass
-        articulation_view = getattr(self, "_articulation_view", None)
+        articulation_view = self._link_transform_view
         if target_mass is None or articulation_view is None:
             return
-        raw_masses = articulation_view.get_body_masses()
+        raw_masses = articulation_view.get_masses()
         if raw_masses is None:
             raise RuntimeError(f"Unable to read PhysX link masses for articulation {self._prim_path}")
-        is_tensor = isinstance(raw_masses, torch.Tensor)
-        masses = raw_masses.detach().cpu().numpy() if is_tensor else raw_masses
-        masses_np = np.asarray(masses, dtype=np.float64)
-        if masses_np.ndim == 1:
-            masses_np = masses_np.reshape(1, -1)
+        masses_np = np.asarray(to_numpy(raw_masses), dtype=np.float64).reshape(1, -1).copy()
         total_mass = float(masses_np[0].sum())
         if not np.isfinite(total_mass) or total_mass <= 0.0:
             raise RuntimeError(f"Invalid PhysX link masses for articulation {self._prim_path}: {masses_np}")
         scale = target_mass / total_mass
         masses_np[0] *= scale
-        if is_tensor:
-            scaled_masses = torch.as_tensor(
-                masses_np, dtype=raw_masses.dtype, device=getattr(raw_masses, "device", "cpu")
-            ).reshape(raw_masses.shape)
-            articulation_view.set_body_masses(scaled_masses)
-        else:
-            articulation_view.set_body_masses(masses_np.reshape(np.asarray(masses).shape))
-        readback = articulation_view.get_body_masses()
+        scaled_masses = wp.from_numpy(
+            np.ascontiguousarray(masses_np, dtype=np.float32), dtype=wp.float32, device="cpu"
+        )
+        articulation_view.set_masses(scaled_masses, self._index("cpu"))
+        readback = articulation_view.get_masses()
         if readback is None:
             raise RuntimeError(f"Unable to read back PhysX link masses for articulation {self._prim_path}")
-        if hasattr(readback, "detach"):
-            readback = readback.detach().cpu().numpy()
-        readback_np = np.asarray(readback, dtype=np.float64)
+        readback_np = np.asarray(to_numpy(readback), dtype=np.float64)
         if readback_np.ndim == 1:
             readback_np = readback_np.reshape(1, -1)
         readback_total = float(readback_np[0].sum())
@@ -470,13 +522,9 @@ class ArticulationObject(SingleArticulation):
 
     def get_link_pose(self, link_name: str):
         """
-        Get the current world pose of a link, preferring the PhysX tensor view.
+        Get the current world pose of a link from PhysX after initialization.
 
-        USD xforms can remain at their authored pose when Kit is running
-        headless without rendering.  Reward checks for moving articulation
-        links therefore need the kinematic state published by PhysX.  The USD
-        transform remains a fallback for calls made before articulation
-        initialization or when the tensor backend cannot expose the link.
+        The USD transform is used only for authoring queries before initialization.
 
         Args:
             link_name (str): link name, e.g. "panda_hand"
@@ -485,40 +533,29 @@ class ArticulationObject(SingleArticulation):
             np.ndarray:
                 shape (7,), format [x, y, z, qw, qx, qy, qz]
         """
-        articulation_view = getattr(self, "_articulation_view", None)
-        physics_view = getattr(articulation_view, "_physics_view", None)
+        physics_view = getattr(self, "_link_transform_view", None)
         if physics_view is not None:
-            try:
-                sim_view = getattr(self, "physics_sim_view", None)
-                update_kinematic = getattr(sim_view, "update_articulations_kinematic", None)
-                if callable(update_kinematic):
-                    update_kinematic()
-                link_index = articulation_view.get_link_index(link_name)
-                transforms = physics_view.get_link_transforms()
-                if hasattr(transforms, "detach"):
-                    transforms = transforms.detach().cpu().numpy()
-                transforms = np.asarray(transforms, dtype=np.float32)
-                if transforms.ndim == 2:
-                    transforms = transforms.reshape(1, transforms.shape[0], transforms.shape[1])
-                transform = transforms[0, int(link_index)]
-                if transform.shape[0] >= 7 and np.isfinite(transform[:7]).all():
-                    # PhysX tensors use [x, y, z, qx, qy, qz, qw].
-                    return np.asarray(
-                        [
-                            transform[0],
-                            transform[1],
-                            transform[2],
-                            transform[6],
-                            transform[3],
-                            transform[4],
-                            transform[5],
-                        ],
-                        dtype=np.float32,
-                    )
-            except Exception:
-                # Initialization order and older Isaac versions may not expose
-                # link tensors yet.  Keep the USD fallback below available.
-                pass
+            link_index = physics_view.shared_metatype.link_indices.get(link_name)
+            if link_index is None:
+                raise ValueError(f"Cannot find link '{link_name}' under articulation root {self._prim_path}")
+            self._physics_manager.update_kinematics()
+            transforms = to_numpy(physics_view.get_link_transforms().view(wp.float32)).reshape(1, -1, 7)
+            transform = transforms[0, link_index]
+            if not np.isfinite(transform).all():
+                raise RuntimeError(f"Invalid PhysX transform for link '{link_name}' at {self._prim_path}")
+            # PhysX tensors use XYZW; RoboDojo's public pose layout is WXYZ.
+            return np.asarray(
+                [
+                    transform[0],
+                    transform[1],
+                    transform[2],
+                    transform[6],
+                    transform[3],
+                    transform[4],
+                    transform[5],
+                ],
+                dtype=np.float32,
+            )
 
         link_prim = self._find_link_prim_by_name(link_name)
         if link_prim is None:
@@ -570,6 +607,16 @@ class ArticulationObject(SingleArticulation):
 
     def reset_drive_targets(self):
         """Reset every joint's DriveAPI target position back to its initial value."""
+        physics_view = getattr(self, "_link_transform_view", None)
+        dof_targets = getattr(self, "_reset_drive_dof_targets", None)
+        if physics_view is not None and dof_targets is not None:
+            values = physics_view.get_dof_position_targets()
+            native_targets = wp.to_torch(values)
+            native_targets[0] = torch.as_tensor(
+                dof_targets, dtype=native_targets.dtype, device=native_targets.device
+            )
+            physics_view.set_dof_position_targets(values, self._index(values.device))
+            return
         for path, value in (self.initial_drive_targets or {}).items():
             joint_prim = get_prim_at_path(path)
             if joint_prim is None or not joint_prim.IsValid():
@@ -582,11 +629,8 @@ class ArticulationObject(SingleArticulation):
             if not target_attr:
                 target_attr = drive_api.CreateTargetPositionAttr()
             target_attr.Set(value)
-        dof_targets = getattr(self, "_reset_drive_dof_targets", None)
-        if dof_targets is not None:
-            from isaacsim.core.utils.types import ArticulationAction
-
-            self.apply_action(ArticulationAction(joint_positions=dof_targets.copy()))
+        if physics_view is None and dof_targets is not None:
+            self._articulation.set_dof_position_targets(as_batch(dof_targets))
 
     def _dof_drive_targets(self, drive_targets: dict):
         """Order captured drive targets by DOF in PhysX units.

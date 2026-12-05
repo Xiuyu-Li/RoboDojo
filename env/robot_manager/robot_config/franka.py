@@ -1,6 +1,7 @@
 from isaaclab.actuators import ImplicitActuatorCfg
 from isaaclab.assets.articulation import ArticulationCfg
 import isaaclab.sim as sim_utils
+from isaaclab_physx.sim.schemas import PhysxArticulationRootPropertiesCfg, PhysxRigidBodyPropertiesCfg
 
 from env.global_configs import ROBOTS_PATH
 
@@ -10,11 +11,11 @@ def get_robot_config():
         spawn=sim_utils.UsdFileCfg(
             usd_path=f"{ROBOTS_PATH}/franka/Franka.usd",
             activate_contact_sensors=False,
-            rigid_props=sim_utils.RigidBodyPropertiesCfg(
+            rigid_props=PhysxRigidBodyPropertiesCfg(
                 disable_gravity=True,
                 max_depenetration_velocity=5.0,
             ),
-            articulation_props=sim_utils.ArticulationRootPropertiesCfg(
+            articulation_props=PhysxArticulationRootPropertiesCfg(
                 enabled_self_collisions=True,
                 solver_position_iteration_count=8,
                 solver_velocity_iteration_count=0,
@@ -34,7 +35,7 @@ def get_robot_config():
                 "panda_finger_joint2": 0.04,
             },
             pos=(0.25, -0.25, 0.0),
-            rot=(0.707, 0, 0, 0.707),
+            rot=(0, 0, 0.707, 0.707),
         ),
         actuators={
             "panda_shoulder": ImplicitActuatorCfg(

@@ -42,9 +42,17 @@ class CuroboPlanner:
         self.robot_origin_pose = robot_origin_pose
         self.active_joints_name = active_joints_name
         self.all_joints = all_joints
-        # translate from baselink to arm's base
-        with open(self.yml_path) as f:
-            yml_data = yaml.safe_load(f)
+        cfg_path = Path(self.yml_path)
+        if cfg_path.is_file():
+            yml_data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        else:
+            # Public asset bundles ship templates. Read them on a read-only mount
+            # using the same asset-root substitution as the native setup command.
+            assets = cfg_path.parent.parent.parent
+            template = cfg_path.with_name(f"{cfg_path.stem}_tmp{cfg_path.suffix}")
+            text = template.read_text(encoding="utf-8")
+            root = str(assets.resolve().parent)
+            yml_data = yaml.safe_load(text.replace("${ASSETS_PATH}", root).replace("$ASSETS_PATH", root))
         self.frame_bias = yml_data["planner"]["frame_bias"]
 
         self.robot_cfg, self.scene_model = self._build_robot_and_scene_cfg(yml_data, table_height)

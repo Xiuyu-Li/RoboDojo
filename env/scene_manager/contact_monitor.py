@@ -88,9 +88,16 @@ def release_contact_processing() -> None:
 
 
 def to_numpy(value, dtype=float):
-    """Convert a torch tensor / array-like into a NumPy array."""
+    """Convert Torch, Warp, USD array, and array-like values to NumPy."""
     if hasattr(value, "detach"):
         value = value.detach().cpu().numpy()
+    elif type(value).__module__.startswith("warp"):
+        if str(value.device).startswith("cuda"):
+            import warp as wp
+
+            value = wp.to_torch(value).detach().cpu().numpy()
+        else:
+            value = value.numpy()
     return np.asarray(value, dtype=dtype)
 
 
@@ -128,18 +135,14 @@ def create_contact_view(prim_path_A, prim_path_B, name, max_contact_count=DEFAUL
     settings = _get_carb_settings()
     if settings is not None:
         settings.set_bool(CONTACT_PROCESSING_SETTING, False)
-    from isaacsim.core.api.sensors import RigidContactView
-    from isaacsim.core.simulation_manager import SimulationManager
+    from isaaclab.sim import SimulationContext
 
-    view = RigidContactView(
-        prim_paths_expr=[str(prim_path_A)],
-        filter_paths_expr=[str(prim_path_B)],
-        name=str(name).replace("/", "_"),
-        prepare_contact_sensors=True,
-        max_contact_count=int(max_contact_count),
+    physics_view = SimulationContext.instance().physics_manager.get_physics_sim_view()
+    return physics_view.create_rigid_contact_view(
+        [str(prim_path_A)],
+        filter_patterns=[[str(prim_path_B)]],
+        max_contact_data_count=int(max_contact_count),
     )
-    view.initialize(physics_sim_view=SimulationManager.get_physics_sim_view())
-    return view
 
 
 def read_contact_points(contact_view, dt, env_origin=None):
@@ -150,7 +153,7 @@ def read_contact_points(contact_view, dt, env_origin=None):
     shared contact buffer that belongs to the first sensor/filter pair is
     used; ignoring the pair indices can reuse stale contacts of another pair.
     """
-    contact_data = contact_view.get_contact_force_data(dt=dt)
+    contact_data = contact_view.get_contact_data(dt)
     if contact_data is None or len(contact_data) < 2:
         return None
     normal_forces = to_numpy(contact_data[0]).reshape(-1)
@@ -178,14 +181,14 @@ def read_contact_separations(contact_view, dt):
     """Read PhysX contact separations for the first sensor/filter pair.
 
     Isaac Sim exposes contact distances as the fourth item returned by
-    ``RigidContactView.get_contact_force_data``.  A negative value means that
+    ``omni.physics.tensors.RigidContactView.get_contact_data``. A negative value means that
     the reported contact shapes overlap at the sampled solver step.  Older
     Isaac Sim versions may omit this item, in which case ``None`` is
     returned.  The pair-count slice mirrors :func:`read_contact_points` so a
     stale contact from another sensor pair is never attributed to this pair.
     """
     try:
-        contact_data = contact_view.get_contact_force_data(dt=dt)
+        contact_data = contact_view.get_contact_data(dt)
     except Exception:
         return None
     if contact_data is None or len(contact_data) < 4:
@@ -474,7 +477,7 @@ class ContactMonitor:
         if not prim_path:
             return False
         try:
-            from isaacsim.core.utils.prims import get_prim_at_path
+            from env.scene_manager.objects.sim_api import get_prim_at_path
 
             prim = get_prim_at_path(str(prim_path))
             return prim is not None and prim.IsValid()
@@ -484,8 +487,7 @@ class ContactMonitor:
     @staticmethod
     def _read_com_local(obj):
         try:
-            com_positions, _ = obj._rigid_prim_view.get_coms()
-            com = to_numpy(com_positions).reshape(-1, 3)[0]
+            com = to_numpy(obj.get_com_local()).reshape(3)
             return com if np.all(np.isfinite(com)) else np.zeros(3)
         except Exception:
             return np.zeros(3)
