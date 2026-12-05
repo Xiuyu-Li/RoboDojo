@@ -72,7 +72,7 @@ probe_tcp() {
   local host="$1"
   local port="$2"
   local timeout_s="${3:-5}"
-  timeout "${timeout_s}" bash -c ">/dev/tcp/${host}/${port}" 2>/dev/null
+  timeout "${timeout_s}" bash -c ': >"/dev/tcp/$1/$2"' _ "${host}" "${port}" 2>/dev/null
 }
 
 run_doctor() {
@@ -338,8 +338,9 @@ run_client() {
   local env_cfg="arx_x5"
   local policy_name=""
   local policy_dir=""
-  local policy_host="127.0.0.1"
+  local policy_host=""
   local policy_port=""
+  local policy_url=""
   local seed="0"
   local env_gpu="0"
   local gpu_ids=""
@@ -364,6 +365,7 @@ run_client() {
       --policy-dir) need_value "$@"; policy_dir="$(abs_path "$2")"; shift 2 ;;
       --policy-host) need_value "$@"; policy_host="$2"; shift 2 ;;
       --policy-port) need_value "$@"; policy_port="$2"; shift 2 ;;
+      --policy-url) need_value "$@"; policy_url="$2"; shift 2 ;;
       --seed) need_value "$@"; seed="$2"; shift 2 ;;
       --env-gpu) need_value "$@"; env_gpu="$2"; shift 2 ;;
       --gpu-ids) need_value "$@"; gpu_ids="$2"; shift 2 ;;
@@ -385,7 +387,7 @@ run_client() {
       --dry-run) dry_run="true"; shift ;;
       -h|--help)
         cat <<'EOF'
-Usage: bash scripts/robodojo.sh client --task TASK (--policy-name NAME | --policy-dir PATH) --policy-host HOST --policy-port PORT [options]
+Usage: bash scripts/robodojo.sh client --task TASK (--policy-name NAME | --policy-dir PATH) (--policy-url URL | --policy-port PORT [--policy-host HOST]) [options]
 
 Runs the RoboDojo simulator client against an already-running external policy
 server. Pair with `robodojo.sh server` on the policy machine.
@@ -403,7 +405,8 @@ Required:
   --policy-name NAME     XPolicyLab deploy module (XPolicyLab/policy/<NAME>/deploy.py)
                          Omit when --policy-dir is set (name inferred from directory)
   --policy-dir PATH      Same as eval's --policy-dir; sets --policy-name from basename
-  --policy-host HOST     Policy server IP / hostname reachable from this client
+  --policy-url URL       Full ws:// or wss:// endpoint for a single task, including any path
+  --policy-host HOST     Policy server IP / hostname (default: 127.0.0.1)
   --policy-port PORT     Policy server TCP port
 
 Common options:
@@ -463,6 +466,17 @@ EOF
   if [[ -z "${task}" ]]; then
     batch_mode="true"
   fi
+  if [[ -n "${policy_url}" ]]; then
+    if [[ "${batch_mode}" == "true" || -n "${policy_host}" || -n "${policy_port}" ]]; then
+      echo "[robodojo client] --policy-url requires a single --task and cannot be combined with --policy-host or --policy-port" >&2
+      return 2
+    fi
+    local address
+    address="$(python3 "${ROOT_DIR}/src/eval_client/policy_address.py" "${policy_url}")" || return $?
+    read -r policy_host policy_port <<< "${address}"
+  else
+    policy_host="${policy_host:-127.0.0.1}"
+  fi
 
   if [[ "${batch_mode}" == "true" ]]; then
     if [[ -z "${policy_host}" || -z "${policy_port}" ]]; then
@@ -516,7 +530,7 @@ EOF
   run_tasks --validate-task "${task}"
 
   if [[ -z "${policy_host}" || -z "${policy_port}" ]]; then
-    echo "[robodojo client] single-task mode requires --task, --policy-host, and --policy-port" >&2
+    echo "[robodojo client] single-task mode requires --policy-url or --policy-port" >&2
     exit 2
   fi
   if [[ "${policy_host}" == *","* || "${policy_port}" == *","* ]]; then
@@ -535,14 +549,17 @@ EOF
     --task_name "${task}"
     --env_cfg_type "${env_cfg}"
     --policy_name "${policy_name}"
-    --host "${policy_host}"
-    --port "${policy_port}"
     --protocol ws
     --root_dir "${ROOT_DIR}"
     --device_id "${env_gpu}"
     --additional_info "${additional_info}"
     --seed "${seed}"
   )
+  if [[ -n "${policy_url}" ]]; then
+    client_args+=(--policy_server_url "${policy_url}")
+  else
+    client_args+=(--host "${policy_host}" --port "${policy_port}")
+  fi
 
   echo "[robodojo client] task=${task} policy=${policy_name} server=${policy_host}:${policy_port} eval_num=${EVAL_NUM:-default}"
 

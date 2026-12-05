@@ -9,6 +9,9 @@
 .github/
 .cursor/
 .claude/
+.agents/
+.codex/
+.aws/
 .pre-commit-config.yaml
 .ruff_cache/
 Dev/
@@ -23,7 +26,47 @@ data/
 # ── Assets are mounted at runtime, never baked into the image ─────────
 Assets/
 
+# ── XPolicyLab runtime allowlist ───────────────────────────────────────
+# Keep the transport, policy adapters and their lightweight client helpers.
+# Models, training code, policy environments and local config stay outside.
+XPolicyLab/**
+!XPolicyLab/LICENSE
+!XPolicyLab/__init__.py
+!XPolicyLab/model_template.py
+!XPolicyLab/setup_policy_server.py
+!XPolicyLab/client_server/**/*.py
+!XPolicyLab/utils/action_chunks.py
+!XPolicyLab/utils/live_frames.py
+!XPolicyLab/utils/load_file.py
+!XPolicyLab/utils/openai_responses.py
+!XPolicyLab/utils/process_data.py
+!XPolicyLab/policy/__init__.py
+!XPolicyLab/policy/*/__init__.py
+!XPolicyLab/policy/*/deploy.py
+!XPolicyLab/policy/*/deploy.yml
+!XPolicyLab/policy/demo_policy/model.py
+!XPolicyLab/policy/ME_Brain_1/hist_live.py
+!XPolicyLab/policy/WallX/memory_client.py
+!XPolicyLab/policy/GPT_6_Astra_Direct_EEF/docs.py
+!XPolicyLab/policy/GPT_6_Astra_Direct_EEF/policy.py
+!XPolicyLab/policy/GPT_6_Astra_Direct_EEF/pose.py
+!XPolicyLab/policy/GPT_6_Astra_Direct_EEF/inspect/__init__.py
+!XPolicyLab/policy/GPT_6_Astra_Direct_EEF/inspect/deploy.py
+!XPolicyLab/policy/GPT_6_Astra_Direct_EEF/inspect/embodiment_docs.py
+!XPolicyLab/policy/GPT_6_Astra_Direct_EEF/inspect/policy.py
+!XPolicyLab/policy/GPT_6_Astra_Direct_EEF/inspect/prior_attempt.py
+!XPolicyLab/policy/GPT_6_Astra_Direct_EEF/inspect/probe.py
+!XPolicyLab/policy/GPT_6_Astra_Direct_EEF/inspect/recipes/__init__.py
+!XPolicyLab/policy/GPT_6_Astra_Direct_EEF/inspect/recipes/*.md
+!XPolicyLab/policy/GPT_6_Astra_Direct_EEF/inspect/trace.py
+!XPolicyLab/policy/GPT_6_Astra_Direct_EEF/inspect/types.py
+
 # ── Python caches / build artifacts ──────────────────────────────────
+**/.venv/
+**/.env
+**/.env.*
+**/.cache/
+**/.git
 **/__pycache__/
 **/*.py[cod]
 **/*.egg-info/

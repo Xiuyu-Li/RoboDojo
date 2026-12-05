@@ -1,265 +1,155 @@
-# Run RoboDojo in Docker
+# RoboDojo Docker runner
 
-This image is the **RoboDojo simulation-evaluation side** — Isaac Sim 5.1,
-IsaacLab, CuRobo, the RoboDojo Python stack, and the lightweight XPolicyLab client
-used by `src/eval_client`. It contains **no policy, policy dependencies, or
-checkpoints**: your **policy server runs outside the container** and the sim
-client talks to it over the default WebSocket transport (`protocol: ws` in
-`deploy.yml`), so one image can evaluate any policy.
+This recipe packages only the RoboDojo simulator client, Isaac Sim, Isaac Lab,
+cuRobo, and the lightweight XPolicyLab client/adapters. Run the policy server in
+a separate runtime with its own dependencies and checkpoints. The client reaches
+it over WebSocket through `scripts/robodojo.sh client`.
 
-- Base image: `nvidia/cuda:12.8.1-cudnn-devel-ubuntu22.04` (Ubuntu 22.04 + CUDA 12.8)
-- Conda env inside the image: `RoboDojo` (Python 3.11)
-- Project root inside the container: `/workspace/RoboDojo`
-
-```mermaid
-flowchart LR
-  subgraph host [Host / another machine]
-    policy["Policy server\n(your policy, or the bundled demo_policy)\nbind 0.0.0.0:PORT"]
-  end
-  subgraph container [RoboDojo container]
-    client["scripts/robodojo.sh client\n-> Isaac Sim eval"]
-  end
-  client -->|"WebSocket ws://host:port"| policy
-```
-
-## TL;DR
-
-On a machine with an NVIDIA GPU (driver ≥ 570):
-
-```bash
-sudo bash docker/install_docker_nvidia.sh   # one-time: Docker + NVIDIA Container Toolkit
-newgrp docker                               # (or log out/in) so docker works without sudo
-bash docker/smoke_docker.sh run             # build the image, run a demo eval, assert PASS
-```
-
-The last command prints a per-phase `PASS/FAIL` table and writes a result file.
-(Step 4 uses the bundled demo server, which needs the native `RoboDojo` env. No
-native env? Build the image and jump to [step 5](#5-evaluate-your-own-policy).)
-
-Everything below explains each step and how to plug in your own policy.
-
-## 1. Prerequisites
-
-| Need | Details |
+| Component | Pinned release |
 | --- | --- |
-| NVIDIA GPU + driver | Driver `570.x` or newer (required by CUDA 12.8). Check with `nvidia-smi`. |
-| Disk space | The image is very large (~200 GB with all Isaac Sim extensions cached) and the build cache adds more — keep **300 GB+** free. |
-| OS | Linux (tested on Ubuntu 22.04). |
-| Assets | The RoboDojo `Assets/` directory on the host (downloaded by `scripts/init_assets.sh`); it is mounted at run time, not baked into the image. |
+| Base | `nvidia/cuda:13.0.0-devel-ubuntu24.04` |
+| Python | 3.12 in `/opt/robodojo`, a uv virtualenv on `PATH` |
+| Isaac Sim | 6.2.0 (`6.2.0.0` package version) |
+| Isaac Lab | `isaaclab[isaacsim]==3.0.0` with the v3.0.0 overrides |
+| Torch | `torch==2.11.0`, `torchvision==0.26.0`, cu130 |
+| cuRobo | `d17b54ce32cba095c0b000c4c58777075d11de0e`, `cu13` extra |
 
-## 2. Install Docker + the NVIDIA Container Toolkit
+## Distribution and license acceptance
 
-If Docker and the toolkit already work with `--gpus all`, skip to step 3.
+The Dockerfile is distributed as source. Building the recipe downloads
+official dependencies directly from NVIDIA, PyTorch, and the other upstream
+package indexes. Users obtain and use those dependencies under their providers'
+terms.
 
-The bundled installer sets up Docker Engine, the NVIDIA Container Toolkit, the
-`nvidia` runtime, and adds you to the `docker` group:
+Review the [NVIDIA Isaac Sim license](https://www.nvidia.com/en-us/agreements/enterprise-software/isaac-sim-additional-software-and-materials-license/)
+before launch. Isaac Sim 6.2 requires `OMNI_KIT_ACCEPT_EULA=YES` for
+non-interactive Python launch. Set this at runtime for your own launch.
+
+## Prerequisites
+
+- Linux x86_64, Docker, and NVIDIA Container Toolkit.
+- A GPU and Linux driver supported by the [Isaac Sim 6.2 requirements](https://docs.isaacsim.omniverse.nvidia.com/6.2.0/installation/requirements.html).
+  Camera evaluations need a GPU with RTX rendering support. NVIDIA lists Linux
+  driver `595.58.03` for Isaac Sim RTX on x86_64. Driver `580.65.06` is the
+  CUDA 13 compatibility floor for the Torch stack.
+- Enough disk space for the large Isaac Sim package set and build cache.
+- A predownloaded RoboDojo `Assets/` directory and a writable `eval_result/`.
+- A separately running policy server reachable from the container.
+
+Verify the container toolkit with:
 
 ```bash
-sudo bash docker/install_docker_nvidia.sh
-newgrp docker      # or log out and back in
+docker run --rm --gpus all \
+  -e NVIDIA_DRIVER_CAPABILITIES=all \
+  nvidia/cuda:13.0.0-base-ubuntu24.04 nvidia-smi
 ```
 
-Verify the GPU is visible inside a container:
+`docker/install_docker_nvidia.sh` is available for hosts that still need Docker
+and the NVIDIA Container Toolkit.
 
-```bash
-docker run --rm --gpus all nvidia/cuda:12.8.1-cudnn-devel-ubuntu22.04 nvidia-smi
-```
-
-You should see your GPU listed. If not, see [Troubleshooting](#6-troubleshooting).
-
-> **China networks:** the installer auto-detects a restricted network and switches
-> to TUNA/USTC apt mirrors + Docker Hub registry mirrors. Force it with
-> `USE_CN_MIRRORS=1` (or disable with `USE_CN_MIRRORS=0`). Details in
-> [Appendix B](#appendix-b-china-networks).
-
-## 3. Build the image
+## Build
 
 From the repository root:
 
 ```bash
-docker build -t robodojo:cuda12.8 .
+docker build \
+  --build-arg ROBODOJO_CODE_REVISION="$(git rev-parse HEAD)" \
+  -t robodojo:isaac6.2 .
 ```
 
-- The **first build takes ~1 hour** (it downloads Isaac Sim and compiles CuRobo's
-  CUDA kernels). Later builds reuse the layer cache and are fast.
-- Headless RTX rendering works out of the box — the required libraries and a
-  single Vulkan ICD are baked in (see [Appendix A](#appendix-a-configuration-reference)).
-- `smoke_docker.sh run` (step 4) builds the image for you, so you can skip this
-  step if you go straight there.
+The optional build argument records the source revision in runtime provenance.
+It can also be supplied or overridden with `-e ROBODOJO_CODE_REVISION=<REVISION>`.
+Set `--build-arg UBUNTU_APT_MIRROR=<MIRROR_URL>` to select an Ubuntu mirror that
+carries the signed Noble release, updates, security updates, and backports.
 
-> **China networks:** `smoke_docker.sh` passes the right mirror `--build-arg`s
-> automatically. For a manual build, see [Appendix B](#appendix-b-china-networks).
+The build uses the official Isaac Lab 3.0.0 `isaacsim` extra and its
+release-tagged uv override file. It then reinstalls the exact cu130 Torch wheels
+to prevent index resolution from leaving a CPU Torch build. cuRobo is built from
+the existing pinned gitlink. The old vendored IsaacLab submodule is not used.
+Adapters with additional client-side dependencies, such as PhysicalRSI, require
+those dependencies in a derived image.
 
-## 4. Run the demo evaluation
+## Run against a local policy server
 
-The fastest way to confirm the whole loop works is the bundled end-to-end check:
+Start the policy server in its own environment and bind it to an interface the
+container can reach. For a server listening on the same host, this example uses
+host networking. Set `OMNI_KIT_ACCEPT_EULA=YES` after accepting the NVIDIA terms.
 
 ```bash
-bash docker/smoke_docker.sh run
-```
-
-It runs, in order: GPU-in-container → image build → start the bundled `demo_policy`
-server → a real container eval → assert the result file. A final table reports
-each phase, and results land under `eval_result/`.
-
-`demo_policy` is a zero-action dummy, so `success_rate: 0.0` is **expected** — the
-point is that the pipeline renders, talks to the policy over WebSocket, steps the sim,
-checks the reward, and writes a valid result:
-
-```json
-{ "success_rate": 0.0, "eval_time": 1, "score": 0.0, "details": { "0": { "success": false } } }
-```
-
-Watch progress live from a second terminal with `bash docker/smoke_docker.sh monitor`.
-
-> **Note:** `smoke_docker.sh` launches the demo server **on the host** using the
-> native `RoboDojo` conda env (from `scripts/install.sh`). If you don't have the
-> native env and only want Docker, skip this step and go to
-> [step 5](#5-evaluate-your-own-policy), pointing the eval at any policy server you
-> run yourself — the demo server is only a convenience.
-
-## 5. Evaluate your own policy
-
-The container is the simulator side; you run the **policy server** yourself and the
-container connects over WebSocket (`protocol: ws`, same as `deploy.yml`).
-
-**5.1 — Start your policy server** (outside the container). Bind it to `0.0.0.0`
-(all interfaces), not `127.0.0.1`, so a container can reach it. See
-[XPolicyLab](../XPolicyLab/README.md) for policy servers.
-
-**5.2 — Run the eval** in the container, pointing `--policy-host`/`--policy-port`
-at your server:
-
-```bash
-docker run --rm -it \
-  --gpus all --network host --ipc host \
+docker run --rm -it --gpus all --network host --ipc host \
+  -e OMNI_KIT_ACCEPT_EULA=YES \
+  -e OMNI_KIT_ALLOW_ROOT=1 \
   -v "$PWD/Assets:/workspace/RoboDojo/Assets:ro" \
   -v "$PWD/Assets:$PWD/Assets:ro" \
   -v "$PWD/eval_result:/workspace/RoboDojo/eval_result" \
   -v "$HOME/.cache/warp:/root/.cache/warp" \
   -v "$HOME/.local/share/ov:/root/.local/share/ov" \
   -v "$HOME/.cache/ov:/root/.cache/ov" \
-  robodojo:cuda12.8 \
+  robodojo:isaac6.2 \
   bash scripts/robodojo.sh client \
     --task stack_bowls \
-    --policy-name GR00T_N17 \
-    --policy-host 127.0.0.1 --policy-port 9999 \
-    --ckpt <your_ckpt> --eval-num 1
+    --policy-name <POLICY_NAME> \
+    --policy-host 127.0.0.1 \
+    --policy-port 9999 \
+    --ckpt <CHECKPOINT_LABEL> \
+    --eval-num 1 \
+    --env-gpu 0
 ```
 
-Required client flags: `--task`, `--policy-name` (a directory under
-`XPolicyLab/policy/`), `--policy-host`, `--policy-port`. Common options: `--ckpt`,
-`--eval-num N` (or `native`), `--action-type` (default `ee`), `--env-gpu` (default
-`0`). Add `--dry-run` to print the resolved command without launching anything.
+The second Assets mount preserves pre-generated cuRobo YAMLs with absolute host
+paths. Fresh public asset bundles can use their included cuRobo templates
+directly from the read-only mount.
+The cache mounts avoid repeated Isaac Sim and cuRobo initialization work.
 
-**Mounts explained** (the last three are strongly recommended — they prevent slow
-first starts):
+For a bridge-network container, add
+`--add-host=host.docker.internal:host-gateway` and use
+`--policy-host host.docker.internal`. For a policy server on another machine,
+use its reachable hostname or address. Use `--policy-url wss://policy.example/ws`
+for a TLS endpoint or `--policy-url ws://policy.example:9999/ws` for a plain
+WebSocket endpoint with a path.
 
-| Mount | Why |
-| --- | --- |
-| `Assets → /workspace/RoboDojo/Assets:ro` | Robot/object/layout/material assets (not baked into the image). |
-| `Assets → $PWD/Assets:ro` (same host path) | curobo configs bake **absolute host paths**; this second mount makes them resolve. See [Troubleshooting](#6-troubleshooting). |
-| `eval_result → …/eval_result` | Persist results on the host. |
-| `~/.cache/warp` | Reuse CuRobo's compiled kernels (else it recompiles for minutes on every start). |
-| `~/.local/share/ov`, `~/.cache/ov` | Reuse Isaac Sim extensions/shaders (else Kit may stall pulling them). |
+To expose one host GPU, use `--gpus '"device=0"'` and keep `--env-gpu 0` because
+the selected device becomes index 0 inside the container. With `--gpus all`,
+`--env-gpu` selects among the visible devices.
 
-### Networking: where is your policy server?
+See the [Modal runner guide](../docs/modal.md) for launching the same image on
+Modal.
 
-| Policy server location | Run mode | `--policy-host` |
-| --- | --- | --- |
-| Same host as the container | `--network host` | `127.0.0.1` |
-| Same host, bridge network | `--add-host=host.docker.internal:host-gateway` | `host.docker.internal` |
-| Another machine | default networking | that machine's IP / hostname |
+## Validation and troubleshooting
 
-`localhost` inside a **bridge** container is the container itself, not the host —
-this is the #1 reason "the simulator can't reach the policy server." The `client`
-command checks that the policy server port is reachable before the WebSocket
-handshake and prints guidance if the server is unreachable.
-
-## 6. Troubleshooting
-
-**GPU not visible (`nvidia-smi` fails in a container).** The NVIDIA Container
-Toolkit isn't active. Re-run `sudo bash docker/install_docker_nvidia.sh`, then
-`sudo systemctl restart docker`.
-
-**"Cannot reach the policy server."** Make sure the server binds `0.0.0.0`, and
-match the networking table in step 5. Quick check inside the container:
-`nc -vz <host> <port>`.
-
-**First eval seems to hang for minutes (high CPU, low GPU).** A fresh container
-recompiles CuRobo's Warp kernels and/or pulls Isaac Sim extensions. Mount the host
-caches (step 5) so both are reused. `smoke_docker.sh` does this automatically.
-
-**`ValueError: /abs/host/.../X5A.urdf is not a file`.** curobo robot configs
-(`Assets/Robots/**/curobo.yml`, generated by
-`utils/update_embodiment_config_path.py`) bake in absolute host paths. Mount
-`Assets/` a second time at its original host path (step 5), both read-only.
-`smoke_docker.sh` does this automatically.
-
-**Tiled cameras hang on the first rendered frame.** Already fixed in the image
-(see [Appendix A](#appendix-a-configuration-reference)); make sure you run with
-`--gpus all`.
-
-## Appendix A: Configuration reference
-
-**`smoke_docker.sh` env toggles**
-
-| Env | Effect |
-| --- | --- |
-| `ROBODOJO_SKIP_BUILD=1` | Reuse the existing image (skip the ~1 h build) — fast iteration. |
-| `ROBODOJO_CN_MIRRORS=1/0` | Force China build mirrors on/off (default `auto`). |
-| `ROBODOJO_SMOKE_TASK`, `ROBODOJO_SMOKE_PORT`, `ROBODOJO_SMOKE_POLICY`, … | Override task/port/policy/etc. (see the script header). |
-
-**Volumes**
-
-| Mount | Purpose |
-| --- | --- |
-| `-v "$PWD/Assets:/workspace/RoboDojo/Assets:ro"` | Assets (required at runtime, not baked). |
-| `-v "$PWD/Assets:$PWD/Assets:ro"` | Resolve absolute host paths baked into curobo configs. |
-| `-v "$PWD/eval_result:/workspace/RoboDojo/eval_result"` | Persist per-task eval artifacts on the host. |
-| `-v "$HOME/.cache/warp:/root/.cache/warp"` (and `~/.local/share/ov`, `~/.cache/ov`, `~/.cache/nvidia`, `~/.nv`) | Isaac Sim / CuRobo caches — recommended for fast, offline-friendly starts. |
-| `-e ROBODOJO_USD_ASSET_PREFIX=/path -v /host/usd:/path` | Point at a local Isaac Sim USD asset mirror (optional). |
-
-**GPU selection.** `--gpus all` exposes every GPU; pin one with
-`--gpus '"device=0"'`. Choose the Isaac Sim device with `--env-gpu ID`.
-
-**Headless RTX (already handled).** Tasks render tiled cameras through Isaac Sim's
-RTX path. The image bakes in `libxt6` (needed by Isaac Sim's MaterialX render
-libs) and pins a **single Vulkan ICD** via `ENV VK_ICD_FILENAMES` /
-`VK_DRIVER_FILES` (the toolkit also injects one at run time; two ICDs for the same
-GPU wedge RTX init on the first frame). This requires `--gpus all` and
-`NVIDIA_DRIVER_CAPABILITIES=all` (set by default).
-
-**Build args.** `CUDA_IMAGE` (base image), plus the China mirrors `UBUNTU_MIRROR`,
-`PIP_INDEX_URL`, `MINICONDA_URL`, `CONDA_CHANNEL_MIRROR` (see the `Dockerfile`
-header and [Appendix B](#appendix-b-china-networks)).
-
-**Validate the image without a policy server**
+Run package/config validation inside the built image without a policy server:
 
 ```bash
 docker run --rm --gpus all --network host --ipc host \
   -v "$PWD/Assets:/workspace/RoboDojo/Assets:ro" \
-  robodojo:cuda12.8 \
-  bash scripts/robodojo.sh doctor --skip-policy
+  robodojo:isaac6.2 \
+  bash scripts/robodojo.sh doctor --skip-conda --skip-policy
 ```
 
-## Appendix B: China networks
+The doctor checks distribution versions and cuRobo imports without launching
+Kit. Full evaluations require the caller's EULA opt-in.
 
-Everything auto-detects a restricted network; these are the manual knobs.
-
-**Host install** (`install_docker_nvidia.sh`) — auto-uses TUNA (Docker CE) + USTC
-(NVIDIA toolkit) apt mirrors and sets Docker Hub registry mirrors in
-`/etc/docker/daemon.json`. Force with `USE_CN_MIRRORS=1`, disable with
-`USE_CN_MIRRORS=0`.
-
-**Image build** — `smoke_docker.sh` sets the mirror build-args when it detects (or
-is told, via `ROBODOJO_CN_MIRRORS=1`) a China network. For a manual `docker build`:
+The end-to-end Docker smoke script starts the bundled demo policy in its own
+container using the same image. Explicitly accept the NVIDIA terms for the run:
 
 ```bash
-docker build \
-  --build-arg UBUNTU_MIRROR=mirrors.tuna.tsinghua.edu.cn \
-  --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
-  --build-arg MINICONDA_URL=https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda/Miniconda3-latest-Linux-x86_64.sh \
-  --build-arg CONDA_CHANNEL_MIRROR=https://mirrors.tuna.tsinghua.edu.cn/anaconda \
-  -t robodojo:cuda12.8 .
+ROBODOJO_ACCEPT_NVIDIA_EULA=YES bash docker/smoke_docker.sh run
 ```
+
+The script checks GPU visibility, builds the image, starts the demo policy,
+and validates the result JSON and camera recordings. Use
+`bash docker/smoke_docker.sh clean` to stop containers from the latest smoke run.
+
+Common failures:
+
+- **EULA prompt or immediate Kit exit.** Pass the explicit acceptance variables
+  shown above after reviewing the terms.
+- **Kit rejects root.** Keep `OMNI_KIT_ALLOW_ROOT=1` for this root container, or
+  adapt the recipe to a writable non-root runtime.
+- **No rendering device.** Use a supported driver, `--gpus`, and
+  `NVIDIA_DRIVER_CAPABILITIES=all` (already set in the image). The recipe selects
+  `/etc/vulkan/icd.d/nvidia_icd.json` to avoid duplicate Vulkan drivers.
+- **Cannot reach the policy server.** Check its bind address, port, firewall,
+  and container networking with `nc -vz <HOST> <PORT>`.
+- **Missing robot URDF.** Regenerate the cuRobo YAML paths for the active Assets
+  location or provide the second Assets mount shown above.

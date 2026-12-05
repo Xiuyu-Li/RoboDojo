@@ -67,7 +67,7 @@ if [[ "${bench_name}" != "RoboDojo" ]]; then
   exit 2
 fi
 
-for var_name in root_dir task_name env_cfg_type device_id policy_name port; do
+for var_name in root_dir task_name env_cfg_type device_id policy_name; do
   if [[ -z "${!var_name}" ]]; then
     echo "[ERROR] Missing required argument: --${var_name}"
     exit 1
@@ -75,6 +75,14 @@ for var_name in root_dir task_name env_cfg_type device_id policy_name port; do
 done
 
 cd "$root_dir" || exit 1
+if [[ -n "${policy_server_url}" ]]; then
+  address="$(python3 src/eval_client/policy_address.py "${policy_server_url}")"
+  read -r host port <<< "${address}"
+elif [[ -z "${port}" ]]; then
+  echo "[ERROR] Missing required argument: --port or --policy_server_url" >&2
+  exit 1
+fi
+
 # Config file path
 cfg_file="./env_cfg/${env_cfg_type}.yml"
 if [[ ! -f "$cfg_file" ]]; then
@@ -106,9 +114,6 @@ if [[ "${protocol}" == "ws" ]]; then
 else
   echo "[INFO] policy transport = ${protocol}"
 fi
-if [[ -n "${policy_server_url}" ]]; then
-  echo "[INFO] policy_server_url = ${policy_server_url}"
-fi
 
 if [[ -n "${device_id}" ]]; then
   export CUDA_VISIBLE_DEVICES="${device_id}"
@@ -132,7 +137,8 @@ echo "[INFO] num_envs        = ${num_envs}"
 # defuse same-second collisions when the same task/config is launched
 # in parallel.
 if [[ -z "${ROBODOJO_RUN_ID:-}" ]]; then
-  export ROBODOJO_RUN_ID="$(date +%Y-%m-%d_%H-%M-%S)_$$"
+  ROBODOJO_RUN_ID="$(date +%Y-%m-%d_%H-%M-%S)_$$"
+  export ROBODOJO_RUN_ID
 fi
 echo "[eval_policy] ROBODOJO_RUN_ID=${ROBODOJO_RUN_ID}"
 

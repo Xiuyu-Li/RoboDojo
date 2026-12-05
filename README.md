@@ -8,8 +8,6 @@
 
 </div>
 
-https://private-user-images.githubusercontent.com/88101805/619409345-cc074c5d-4567-4418-8a29-1385aaba9d5b.mp4
-
 ## News
 
 - **December 1, 2026**
@@ -64,6 +62,42 @@ scripts/eval_policy.sh simulator client launched by XPolicyLab eval.sh
 XPolicyLab/            policy server and policy integrations
 Assets/                downloaded robot, object, material, and layout assets
 ```
+
+## 🛠️ Installation and Distribution
+
+The simulator client targets the GA releases below.
+
+| Component | Version |
+| :-- | :-- |
+| Python | 3.12 |
+| Isaac Sim | 6.2.0 (`6.2.0.0` package version) |
+| Isaac Lab | 3.0.0, installed with the official `isaacsim` extra and v3.0.0 resolver overrides |
+| PyTorch / torchvision | 2.11.0 / 0.26.0, CUDA 13.0 wheels |
+| cuRobo | Existing v2 gitlink `d17b54ce…`, installed with the `cu13` extra |
+
+Create a fresh native simulator environment from the repository root:
+
+```bash
+bash scripts/install.sh --install
+conda activate RoboDojo
+```
+
+The installer preserves the pinned cuRobo and XPolicyLab submodules and installs
+Isaac Lab from the official released package. It does not install a policy
+server or a policy-specific environment. Use XPolicyLab to manage those in a
+separate runtime. New native conda installations use Miniforge/conda-forge;
+containers use a Python 3.12 uv virtualenv directly on `PATH`.
+
+Review NVIDIA's terms before launching or importing Isaac Sim. Opt in explicitly
+for each launch with `OMNI_KIT_ACCEPT_EULA=YES`. Root containers also need
+`OMNI_KIT_ALLOW_ROOT=1`; the Modal adapter sets this only in its root runtime.
+See the [Docker runner guide](docker/README.md) or the [Modal runner guide](docs/modal.md).
+
+**Source-only publication:** this repository publishes source and build recipes,
+not a prebuilt image or redistributed NVIDIA binaries. Each user downloads the
+official NVIDIA dependencies directly from NVIDIA's public package indexes and
+uses them under NVIDIA's applicable license terms. The Isaac Sim license is
+available from [NVIDIA](https://www.nvidia.com/en-us/agreements/enterprise-software/isaac-sim-additional-software-and-materials-license/).
 
 ## 🔌 Policy Integration
 
@@ -122,8 +156,8 @@ Released under the [MIT License](LICENSE).
 
 
 <p align="center">
-  <img alt="Python 3.11" src="https://img.shields.io/badge/Python-3.11-475569?style=flat-square&logo=python&logoColor=white&labelColor=64748b" height="22"/>&nbsp;
-  <img alt="Isaac Sim 5.1" src="https://img.shields.io/badge/Isaac_Sim-5.1-475569?style=flat-square&logo=nvidia&logoColor=76B900&labelColor=64748b" height="22"/>&nbsp;
-  <img alt="Isaac Lab 2.3" src="https://img.shields.io/badge/Isaac_Lab-2.3-475569?style=flat-square&logo=nvidia&logoColor=76B900&labelColor=64748b" height="22"/>&nbsp;
+  <img alt="Python 3.12" src="https://img.shields.io/badge/Python-3.12-475569?style=flat-square&logo=python&logoColor=white&labelColor=64748b" height="22"/>&nbsp;
+  <img alt="Isaac Sim 6.2" src="https://img.shields.io/badge/Isaac_Sim-6.2-475569?style=flat-square&logo=nvidia&logoColor=76B900&labelColor=64748b" height="22"/>&nbsp;
+  <img alt="Isaac Lab 3.0" src="https://img.shields.io/badge/Isaac_Lab-3.0-475569?style=flat-square&logo=nvidia&logoColor=76B900&labelColor=64748b" height="22"/>&nbsp;
   <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-475569?style=flat-square&labelColor=64748b" height="22"/>
 </p>
