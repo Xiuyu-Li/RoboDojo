@@ -95,7 +95,7 @@ New code imports from `env.*`.
 
 ## Tasks
 
-- **54 runnable task configs** (42 base + 12 `_random` generalization variants).
+- **54 task configs** (42 base + 12 `_random` generalization variants). The Isaac Sim 6.2 runner currently rejects the three liquid configs because it lacks GPU particle support. Use `tasks --only-runnable` for evaluation sweeps.
 - Registration is dynamic: `task_registry.load_task_class(task_name)` imports `task.RoboDojo.tasks.<task_name>` and expects class name == module name.
 - Config path: `task/RoboDojo/config/<task_name>.yml`.
 - Inventory: `bash scripts/robodojo.sh tasks` or `python scripts/internal/task_inventory.py --format json --check`.

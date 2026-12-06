@@ -5,20 +5,20 @@
 # whole procedure is working:
 #   [1] GPU is visible inside a container   (docker run --gpus all ... nvidia-smi)
 #   [2] build the robodojo image            (docker build)
-#   [3] start the demo_policy server (host, WebSocket / protocol: ws)
+#   [3] start the demo_policy server in a separate Docker container
 #   [4] run a real container eval           (docker run ... robodojo.sh client)
-#   [5] assert eval_result/.../_result.json (eval_time >= 1)
+#   [5] validate the requested episodes and their camera recordings
 #
 # Usage:
 #   bash docker/smoke_docker.sh run        # run + monitor the whole procedure
 #   bash docker/smoke_docker.sh monitor    # attach a live view to the latest run
-#   bash docker/smoke_docker.sh clean      # stop leftover server, prune smoke logs
+#   bash docker/smoke_docker.sh clean      # stop containers from the latest smoke run
 #
 # Everything is overridable via env (defaults chosen to match the verified run):
-#   ROBODOJO_IMAGE=robodojo:cuda12.8  ROBODOJO_SMOKE_TASK=stack_bowls
-#   ROBODOJO_SMOKE_POLICY=demo_policy ROBODOJO_SMOKE_PORT=6060
+#   ROBODOJO_IMAGE=robodojo:isaac6.2  ROBODOJO_SMOKE_TASK=stack_bowls
+#   ROBODOJO_SMOKE_PORT=6060
 #   ROBODOJO_SMOKE_ENV_CFG=arx_x5     ROBODOJO_SMOKE_ACTION_TYPE=joint
-#   ROBODOJO_SMOKE_EVAL_NUM=1         ROBODOJO_CONDA_ENV=RoboDojo
+#   ROBODOJO_SMOKE_EVAL_NUM=1
 
 set -uo pipefail
 
@@ -26,37 +26,22 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG_DIR="${ROOT_DIR}/docker/smoke_logs"
 mkdir -p "${LOG_DIR}"
 
-IMAGE="${ROBODOJO_IMAGE:-robodojo:cuda12.8}"
+IMAGE="${ROBODOJO_IMAGE:-robodojo:isaac6.2}"
 TASK="${ROBODOJO_SMOKE_TASK:-stack_bowls}"
-POLICY="${ROBODOJO_SMOKE_POLICY:-demo_policy}"
+POLICY=demo_policy
 PORT="${ROBODOJO_SMOKE_PORT:-6060}"
 ENV_CFG="${ROBODOJO_SMOKE_ENV_CFG:-arx_x5}"
 ACTION_TYPE="${ROBODOJO_SMOKE_ACTION_TYPE:-joint}"
 EVAL_NUM="${ROBODOJO_SMOKE_EVAL_NUM:-1}"
-CONDA_ENV="${ROBODOJO_CONDA_ENV:-RoboDojo}"
-CUDA_BASE_IMAGE="${ROBODOJO_CUDA_BASE_IMAGE:-nvidia/cuda:12.8.1-base-ubuntu22.04}"
+CUDA_BASE_IMAGE="${ROBODOJO_CUDA_BASE_IMAGE:-nvidia/cuda:13.0.0-base-ubuntu24.04}"
 
-# ── China mirror build args (resolved at run time; ROBODOJO_CN_MIRRORS=1/0) ───
-CN_MIRRORS=""
 BUILD_ARGS=()
-resolve_build_args() {
-    CN_MIRRORS="${ROBODOJO_CN_MIRRORS:-auto}"
-    if [[ "${CN_MIRRORS}" == "auto" ]]; then
-        if curl -fsS --connect-timeout 8 https://download.docker.com/linux/ubuntu/gpg -o /dev/null 2>/dev/null; then
-            CN_MIRRORS=0
-        else
-            CN_MIRRORS=1
-        fi
-    fi
-    if [[ "${CN_MIRRORS}" == "1" ]]; then
-        BUILD_ARGS=(
-            --build-arg "UBUNTU_MIRROR=${ROBODOJO_UBUNTU_MIRROR:-mirrors.tuna.tsinghua.edu.cn}"
-            --build-arg "PIP_INDEX_URL=${ROBODOJO_PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
-            --build-arg "MINICONDA_URL=${ROBODOJO_MINICONDA_URL:-https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda/Miniconda3-latest-Linux-x86_64.sh}"
-            --build-arg "CONDA_CHANNEL_MIRROR=${ROBODOJO_CONDA_CHANNEL_MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/anaconda}"
-        )
-    fi
-}
+if [[ -n "${UBUNTU_APT_MIRROR:-}" ]]; then
+    BUILD_ARGS+=(--build-arg "UBUNTU_APT_MIRROR=${UBUNTU_APT_MIRROR}")
+fi
+if [[ -n "${ROBODOJO_CODE_REVISION:-}" ]]; then
+    BUILD_ARGS+=(--build-arg "ROBODOJO_CODE_REVISION=${ROBODOJO_CODE_REVISION}")
+fi
 
 # ── tiny helpers ──────────────────────────────────────────────────────────────
 c_grn=$'\e[1;32m'; c_red=$'\e[1;31m'; c_ylw=$'\e[1;33m'; c_rst=$'\e[0m'
@@ -91,18 +76,25 @@ dk() {
 # ── status file (append-only key=value; monitor reads the last of each key) ────
 RUN_ID=""; RUN_LOG=""; BUILD_LOG=""; SERVER_LOG=""; EVAL_LOG=""; STATUS_FILE=""
 SERVER_PID=""
+SERVER_NAME=""
+CLIENT_NAME=""
 
 log()   { echo "[$(now)] $*" | tee -a "${RUN_LOG}"; }
 put()   { echo "$1=$2" >> "${STATUS_FILE}"; }
 phase() { put phase "$1"; put active_log "${2:-}"; log "${c_ylw}== phase: $1 ==${c_rst}"; }
 
 cleanup_server() {
-    if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" 2>/dev/null; then
-        kill "${SERVER_PID}" 2>/dev/null || true
-        log "stopped policy server (pid ${SERVER_PID})"
+    if [[ -n "${SERVER_PID}" ]]; then
+        if ! dk stop --time 5 "${SERVER_NAME}" >/dev/null 2>&1; then
+            kill "${SERVER_PID}" 2>/dev/null || true
+        fi
+        wait "${SERVER_PID}" 2>/dev/null || true
+        SERVER_PID=""
     fi
 }
 trap cleanup_server EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fail() { put "$1" FAIL; put overall FAILED; log "${c_red}[FAIL] ${2:-$1}${c_rst}"; final_report; exit 1; }
 pass() { put "$1" PASS; log "${c_grn}[ok] $1${c_rst}"; }
@@ -128,7 +120,7 @@ phase_build() {
         fi
         log "ROBODOJO_SKIP_BUILD=1 but ${IMAGE} not found — building anyway"
     fi
-    log "building ${IMAGE} (cn_mirrors=${CN_MIRRORS}; this is the slow one; tail ${BUILD_LOG})"
+    log "building ${IMAGE} (tail ${BUILD_LOG})"
     dk build "${BUILD_ARGS[@]}" -t "${IMAGE}" -f "${ROOT_DIR}/Dockerfile" "${ROOT_DIR}" >"${BUILD_LOG}" 2>&1
     local rc=$?
     if [[ ${rc} -ne 0 ]]; then
@@ -141,32 +133,27 @@ phase_build() {
 
 phase_server() {
     phase server "${SERVER_LOG}"
-    local conda_base
-    conda_base="$(conda info --base 2>/dev/null || echo "${HOME}/miniconda3")"
-    # shellcheck disable=SC1091
-    source "${conda_base}/etc/profile.d/conda.sh" 2>/dev/null \
-        || fail server "cannot source conda from ${conda_base}"
-    conda activate "${CONDA_ENV}" 2>/dev/null || fail server "cannot activate conda env '${CONDA_ENV}'"
-
-    PYTHONPATH="${ROOT_DIR}:${ROOT_DIR}/XPolicyLab" \
-    nohup python "${ROOT_DIR}/XPolicyLab/setup_policy_server.py" \
-        --config_path "${ROOT_DIR}/XPolicyLab/policy/${POLICY}/deploy.yml" \
+    if timeout 2 bash -c ': >"/dev/tcp/127.0.0.1/$1"' _ "${PORT}" 2>/dev/null; then
+        fail server "policy port ${PORT} is already in use"
+    fi
+    dk run --rm --network host --name "${SERVER_NAME}" \
+        -e PYTHONPATH=/workspace/RoboDojo:/workspace/RoboDojo/XPolicyLab \
+        "${IMAGE}" python -u XPolicyLab/setup_policy_server.py \
+        --config_path "XPolicyLab/policy/${POLICY}/deploy.yml" \
         --protocol ws \
         --overrides port="${PORT}" host=127.0.0.1 dataset_name=RoboDojo \
             task_name="${TASK}" ckpt_name=demo env_cfg_type="${ENV_CFG}" \
             seed=0 policy_name="${POLICY}" action_type="${ACTION_TYPE}" \
         >"${SERVER_LOG}" 2>&1 &
     SERVER_PID=$!
-    put server_pid "${SERVER_PID}"
-    log "policy server pid=${SERVER_PID}, waiting for 127.0.0.1:${PORT} ..."
+    log "waiting for policy server ${SERVER_NAME} at 127.0.0.1:${PORT}"
 
-    local i
-    for i in $(seq 1 30); do
+    for _ in {1..30}; do
         if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
             log "$(tail -n 20 "${SERVER_LOG}")"
-            fail server "policy server process died during startup; see ${SERVER_LOG}"
+            fail server "policy server container exited during startup; see ${SERVER_LOG}"
         fi
-        if timeout 2 bash -c ">/dev/tcp/127.0.0.1/${PORT}" 2>/dev/null; then
+        if timeout 2 bash -c ': >"/dev/tcp/127.0.0.1/$1"' _ "${PORT}" 2>/dev/null; then
             pass server; return
         fi
         sleep 1
@@ -212,16 +199,19 @@ phase_eval() {
 
     # Headless RTX rendering (single Vulkan ICD + libXt.so.6) is baked into the
     # image (Dockerfile), so nothing extra is needed here at run time.
-    dk run --rm --gpus all --network host --ipc host \
+    dk run --rm --name "${CLIENT_NAME}" --gpus all --network host --ipc host \
         -e ROBODOJO_MAX_BASH_RETRIES=2 \
+        -e ROBODOJO_RUN_ID="${RUN_ID}" \
+        -e OMNI_KIT_ACCEPT_EULA=YES \
+        -e OMNI_KIT_ALLOW_ROOT=1 \
         "${cache_mounts[@]}" \
         "${assets_mounts[@]}" \
         -v "${ROOT_DIR}/eval_result:/workspace/RoboDojo/eval_result" \
         "${IMAGE}" \
         bash scripts/robodojo.sh client \
-            --task "${TASK}" --policy-name "${POLICY}" \
+            --task "${TASK}" --policy-name "${POLICY}" --env-cfg "${ENV_CFG}" \
             --policy-host 127.0.0.1 --policy-port "${PORT}" \
-            --ckpt demo --action-type "${ACTION_TYPE}" --eval-num "${EVAL_NUM}" \
+            --ckpt demo --action-type "${ACTION_TYPE}" --eval-num "${EVAL_NUM}" --num-envs 1 \
         >"${EVAL_LOG}" 2>&1
     local rc=$?
     [[ ${rc} -eq 0 ]] || { log "$(tail -n 30 "${EVAL_LOG}")"; fail eval "container eval exited rc=${rc}; see ${EVAL_LOG}"; }
@@ -230,25 +220,17 @@ phase_eval() {
 
 phase_verify() {
     phase verify "${RUN_LOG}"
-    # fix ownership of any root-created result files (container runs as root)
-    dk run --rm -v "${ROOT_DIR}/eval_result:/workspace/RoboDojo/eval_result" \
-        "${IMAGE}" chown -R "$(id -u):$(id -g)" /workspace/RoboDojo/eval_result >/dev/null 2>&1 || true
-
-    local base="${ROOT_DIR}/eval_result/RoboDojo/${TASK}/${POLICY}"
-    local rj
-    rj="$(find "${base}" -name _result.json -newermt "@${RUN_START}" 2>/dev/null | sort | tail -1)"
-    [[ -n "${rj}" ]] || fail verify "no _result.json produced under ${base}"
+    local run_dir="eval_result/RoboDojo/${TASK}/${POLICY}/${ENV_CFG}/0_ckpt_name=demo,action_type=${ACTION_TYPE}/${RUN_ID}"
+    local rj="${ROOT_DIR}/${run_dir}/_result.json"
+    [[ -f "${rj}" ]] || fail verify "no result JSON produced for ${RUN_ID}"
     put result_json "${rj}"
-    log "result: ${rj}"
-    log "$(cat "${rj}")"
-    if python3 - "$rj" <<'PY'
-import json,sys
-d=json.load(open(sys.argv[1]))
-et=d.get("eval_time",0)
-print(f"[verify] success_rate={d.get('success_rate')} eval_time={et} score={d.get('score')}")
-sys.exit(0 if (isinstance(et,(int,float)) and et>=1) else 1)
-PY
-    then pass verify; else fail verify "eval_time < 1 in ${rj}"; fi
+    dk run --rm -v "${ROOT_DIR}/eval_result:/workspace/RoboDojo/eval_result:ro" \
+        "${IMAGE}" python scripts/internal/check_eval_artifacts.py "${run_dir}" --episodes "${EVAL_NUM}" \
+        >>"${RUN_LOG}" 2>&1 || fail verify "invalid results or recordings in ${run_dir}"
+    dk run --rm -v "${ROOT_DIR}/eval_result:/workspace/RoboDojo/eval_result" \
+        "${IMAGE}" chown -R "$(id -u):$(id -g)" "/workspace/RoboDojo/${run_dir}" \
+        >>"${RUN_LOG}" 2>&1 || fail verify "could not set ownership of ${run_dir}"
+    pass verify
 }
 
 final_report() {
@@ -263,9 +245,15 @@ final_report() {
 }
 
 cmd_run() {
+    if [[ "${ROBODOJO_ACCEPT_NVIDIA_EULA:-}" != "YES" ]]; then
+        echo "[smoke] Review the NVIDIA Isaac Sim terms, then set ROBODOJO_ACCEPT_NVIDIA_EULA=YES." >&2
+        exit 2
+    fi
     detect_docker
-    resolve_build_args
-    RUN_ID="$(stamp)"
+    mkdir -p "${ROOT_DIR}/eval_result" || exit 1
+    RUN_ID="$(stamp)_${BASHPID}"
+    SERVER_NAME="robodojo-smoke-policy-${RUN_ID}"
+    CLIENT_NAME="robodojo-smoke-client-${RUN_ID}"
     RUN_LOG="${LOG_DIR}/run_${RUN_ID}.log"
     BUILD_LOG="${LOG_DIR}/build_${RUN_ID}.log"
     SERVER_LOG="${LOG_DIR}/server_${RUN_ID}.log"
@@ -273,10 +261,9 @@ cmd_run() {
     STATUS_FILE="${LOG_DIR}/status_${RUN_ID}.txt"
     : >"${RUN_LOG}"; : >"${STATUS_FILE}"
     ln -sfn "$(basename "${STATUS_FILE}")" "${LOG_DIR}/status_latest.txt"
-    RUN_START=$(date +%s)
 
     put run_id "${RUN_ID}"; put overall RUNNING
-    log "docker mode: ${_DOCKER_MODE} | image=${IMAGE} task=${TASK} policy=${POLICY} port=${PORT} | cn_mirrors=${CN_MIRRORS}"
+    log "docker mode: ${_DOCKER_MODE} | image=${IMAGE} task=${TASK} policy=${POLICY} port=${PORT}"
 
     phase_gpu
     phase_build
@@ -312,8 +299,16 @@ cmd_monitor() {
 }
 
 cmd_clean() {
-    pkill -f "setup_policy_server.py.*policy_name=${POLICY}" 2>/dev/null && echo "stopped leftover server(s)" || true
-    echo "smoke logs in ${LOG_DIR}:"; ls -1 "${LOG_DIR}" 2>/dev/null || true
+    local status="${LOG_DIR}/status_latest.txt" run_id name
+    [[ -f "${status}" ]] || { echo "No Docker smoke run found."; return; }
+    run_id="$(sed -n 's/^run_id=//p' "${status}")"
+    [[ "${run_id}" =~ ^[0-9_-]+$ ]] || { echo "Invalid smoke run ID." >&2; return 1; }
+    detect_docker
+    for name in "robodojo-smoke-client-${run_id}" "robodojo-smoke-policy-${run_id}"; do
+        if dk container inspect "${name}" >/dev/null 2>&1; then
+            dk stop --time 5 "${name}" || return $?
+        fi
+    done
 }
 
 case "${1:-run}" in
