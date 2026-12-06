@@ -4,6 +4,7 @@ import os
 from typing import List, Tuple
 
 from isaacsim.core.experimental.prims import GeomPrim
+from isaacsim.core.experimental.utils import backend as backend_utils
 from isaacsim.core.experimental.utils.prim import is_prim_valid
 from isaacsim.core.experimental.utils.semantics import add_labels, remove_all_labels
 from isaacsim.core.experimental.utils.stage import add_reference_to_stage, get_current_stage
@@ -489,10 +490,14 @@ class CameraManager:
         """
         Return 4x4 camera-to-world matrix for the given camera (world frame).
         Uses the world pose so mounted (wrist) cameras are correctly handled.
+        With Fabric enabled the pose is read from Fabric: PhysX moves the robot links
+        there, and the USD pose of a mounted camera stays at its initial value.
         Quaternion convention: (w, x, y, z).
         """
         camera_xform = self.cameras_xform[env_id][cam_id]
-        pos, quat = self._single_pose_to_torch(camera_xform.get_world_poses())
+        backend = "usdrt" if self.sim.cfg.sim.use_fabric else "usd"
+        with backend_utils.use_backend(backend):
+            pos, quat = self._single_pose_to_torch(camera_xform.get_world_poses())
         pos = pos.numpy().astype(np.float64)
         quat = quat.numpy().astype(np.float64)
         w, x, y, z = quat[0], quat[1], quat[2], quat[3]
