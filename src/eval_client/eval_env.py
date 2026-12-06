@@ -1,17 +1,18 @@
 from copy import deepcopy
 import importlib
+from importlib.metadata import PackageNotFoundError, version
 import inspect
 import json
 import os
 from pathlib import Path
+import subprocess
 
 from client_server.ws.model_client import WsModelClient
 import numpy as np
 import transforms3d as t3d
 import websockets
 
-from env.global_configs import *
-from env.global_configs import BENCHMARK
+from env.global_configs import ASSETS_PATH, BENCHMARK, ROOT_DIR
 from env.observation_manager.obs_manager import ObsManager
 from env.seed_manager.seed_manager import SeedManager
 from src.eval_client.path_utils import (
@@ -43,6 +44,40 @@ def _patch_websockets_proxy_compat():
 
     connect_without_proxy._robodojo_proxy_compat = True
     websockets.connect = connect_without_proxy
+
+
+def _run_provenance(task_name, policy_name, config_name, seed, additional_info):
+    packages = {}
+    for package in ("isaacsim", "isaaclab", "nvidia-curobo", "torch"):
+        try:
+            packages[package] = version(package)
+        except PackageNotFoundError:
+            packages[package] = None
+    code_revision = os.environ.get("ROBODOJO_CODE_REVISION")
+    if not code_revision:
+        try:
+            code_revision = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ROOT_DIR, stderr=subprocess.DEVNULL, text=True
+            ).strip()
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    assets_revision = os.environ.get("ROBODOJO_ASSETS_REVISION")
+    if not assets_revision:
+        version_path = Path(ASSETS_PATH) / "ASSET_VERSION.json"
+        try:
+            assets_revision = json.loads(version_path.read_text(encoding="utf-8")).get("version")
+        except (OSError, ValueError, AttributeError):
+            pass
+    return {
+        "code_revision": code_revision,
+        "assets_revision": assets_revision,
+        "packages": packages,
+        "task": task_name,
+        "environment": config_name,
+        "policy": policy_name,
+        "policy_run": additional_info,
+        "seed": seed,
+    }
 
 
 def create_eval_env(config, app, resume_state=None, **kwargs):
@@ -114,6 +149,15 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
                 resumed_save_dir = resume_state.get("save_dir")
                 if resumed_save_dir:
                     self.save_dir = str(validate_resume_save_dir(resumed_save_dir, expected_parent))
+
+            provenance_path = Path(self.save_dir) / "_provenance.json"
+            if not provenance_path.is_file():
+                save_json(
+                    _run_provenance(
+                        self.task_name, self.policy_name, self.config_name, self.eval_seed, self.additional_info
+                    ),
+                    str(provenance_path),
+                )
 
             # Temp dir for in-progress streaming videos. Orphans left behind by
             # a hard kill (SIGKILL/crash) can't be cleaned via the in-memory
@@ -251,6 +295,11 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             if len(seed) < self.num_envs:
                 seed = seed + [None] * (self.num_envs - len(seed))
 
+            # Saved layouts can change the rigid-body topology. Build each batch
+            # on a fresh USD stage before PhysX creates its GPU tensor views.
+            if self.sim is not None:
+                self.close()
+
             real_indices = [i for i, s in enumerate(seed) if s is not None]
             safe_seed = seed[real_indices[0]] if real_indices else 0
             # Fill None positions with safe_seed so scene_manager can still load
@@ -298,9 +347,7 @@ def create_eval_env(config, app, resume_state=None, **kwargs):
             ]
             if not success and not unstable_envs:
                 unstable_envs = [
-                    idx
-                    for idx in self.current_env_seed_map
-                    if not self.end_flag[idx] and idx not in self.unstable_envs
+                    idx for idx in self.current_env_seed_map if not self.end_flag[idx] and idx not in self.unstable_envs
                 ]
             self.unstable_nums += len(unstable_envs)
             self.episode_nums -= len(unstable_envs)

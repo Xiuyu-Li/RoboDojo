@@ -18,7 +18,6 @@ CONFIG_DIR = ROOT_DIR / "task" / BENCHMARK / "config"
 sys.path.insert(0, str(ROOT_DIR))
 from task.RoboDojo import task_registry  # noqa: E402
 
-
 # Canonical capability groups from https://robodojo-benchmark.com/doc/sim-tasks/.
 # Generalization tasks also have runnable ``*_random`` configurations; those
 # inherit the dimension of their base task in _task_records().
@@ -149,8 +148,11 @@ def _task_records() -> list[dict[str, Any]]:
             "class_exists": name in classes,
             "config": str(config_path.relative_to(ROOT_DIR)) if config_path.exists() else None,
             "config_exists": config_path.exists(),
+            "unsupported_reason": task_registry.unsupported_reason(config_path) if config_path.is_file() else None,
         }
-        record["runnable"] = bool(record["class_exists"] and record["config_exists"])
+        record["runnable"] = bool(
+            record["class_exists"] and record["config_exists"] and not record["unsupported_reason"]
+        )
         records.append(record)
     return records
 
@@ -161,6 +163,7 @@ def _inventory_counts(tasks: list[dict[str, Any]], config_only: list[str]) -> di
         "runnable": sum(1 for task in tasks if task["runnable"]),
         "missing_config": sum(1 for task in tasks if not task["config_exists"]),
         "missing_class": sum(1 for task in tasks if not task["class_exists"]),
+        "unsupported": sum(1 for task in tasks if task["unsupported_reason"]),
         "config_only": len(config_only),
     }
 
@@ -198,6 +201,8 @@ def _print_markdown(inventory: dict[str, Any]) -> None:
             issues.append("missing exported class")
         if not task["config_exists"]:
             issues.append("missing config")
+        if task["unsupported_reason"]:
+            issues.append(task["unsupported_reason"])
         print(
             f"| `{task['name']}` | {task['dimension'] or '-'} | {task['variant']} | "
             f"{'yes' if task['runnable'] else 'no'} | "
@@ -274,11 +279,26 @@ def main() -> int:
         help="Validate dimensions and print their canonical, de-duplicated names.",
     )
     parser.add_argument(
+        "--validate-task",
+        metavar="NAME",
+        help="Check that a single task is available for evaluation.",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
         help="Exit non-zero if any task is missing its config or exported class.",
     )
     args = parser.parse_args()
+
+    if args.validate_task:
+        if not args.validate_task.isidentifier():
+            parser.error(f"invalid task name {args.validate_task!r}")
+        config_path = task_registry.task_config_path(CONFIG_DIR, args.validate_task)
+        if not config_path.is_file() or not (TASK_DIR / f"{args.validate_task}.py").is_file():
+            parser.error(f"unknown task {args.validate_task!r}")
+        if reason := task_registry.unsupported_reason(config_path):
+            parser.error(f"{args.validate_task}: {reason}")
+        return 0
 
     try:
         selected_dimensions = _parse_dimensions(args.dimension)
@@ -310,12 +330,16 @@ def main() -> int:
 
     if args.check:
         all_tasks = build_inventory()["tasks"]
-        broken = [task for task in all_tasks if not task["runnable"] or not task["dimension"]]
+        broken = [
+            task for task in all_tasks if not (task["class_exists"] and task["config_exists"] and task["dimension"])
+        ]
         if broken:
             for task in broken:
                 issues = []
-                if not task["runnable"]:
-                    issues.append("not runnable")
+                if not task["class_exists"]:
+                    issues.append("missing exported class")
+                if not task["config_exists"]:
+                    issues.append("missing config")
                 if not task["dimension"]:
                     issues.append("missing capability dimension")
                 print(f"[ERROR] Task {task['name']}: {', '.join(issues)}", file=sys.stderr)

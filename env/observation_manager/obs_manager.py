@@ -35,9 +35,9 @@ class ObsManager:
         )
         self.robot_cfg = obs_config.get("robot", {})
         self.collect_freq = self.obs_config.get("collect_freq", 0)
-        # Frames the SDG dispatcher must deliver after the physics step before
-        # images are read. One is exact with the zero-delay Kit settings that
-        # the entrypoints enable; render_sync adds one more if they are absent.
+        # App renders allowed after the physics step before images are read.
+        # Native RTX cameras tick from physics simulation time and retain the
+        # latest scheduled frame when a render does not advance that clock.
         self.capture_render_passes = int(self.obs_config.get("capture_render_passes", 1))
         self.capture_render_max_passes = int(self.obs_config.get("capture_render_max_passes", 16))
         if self.collect_freq > 0:
@@ -79,7 +79,7 @@ class ObsManager:
         self.instruction, self.detailed_instruction = self.desc_manager.get_one_description_pair()
 
     def render_for_capture(self):
-        """Render until the camera buffers hold the current physics state.
+        """Render until the native camera buffers are ready for capture.
 
         Call this instead of a bare ``env.render()`` right before ``get_obs``.
         """

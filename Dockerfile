@@ -11,7 +11,7 @@ FROM ${UV_IMAGE} AS uv
 FROM ${CUDA_IMAGE}
 
 COPY --from=uv /uv /uvx /usr/local/bin/
-ARG ROBODOJO_CODE_REVISION=""
+ARG UBUNTU_APT_MIRROR=""
 
 SHELL ["/bin/bash", "-c"]
 
@@ -27,15 +27,20 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_USER=0 \
     PYTHONNOUSERSITE=1 \
     PYTHONPATH=/workspace/RoboDojo \
-    ROBODOJO_CODE_REVISION=${ROBODOJO_CODE_REVISION} \
     VK_DRIVER_FILES=/etc/vulkan/icd.d/nvidia_icd.json
 
 # No EULA or telemetry consent is baked into this image. Callers that launch
 # Isaac Sim must explicitly set OMNI_KIT_ACCEPT_EULA=YES after reviewing the
 # NVIDIA terms. Root containers also require OMNI_KIT_ALLOW_ROOT=1.
 
-RUN sed -i -E 's@http://(archive|security)\.ubuntu\.com/ubuntu@https://\1.ubuntu.com/ubuntu@g' \
-        /etc/apt/sources.list.d/ubuntu.sources && \
+RUN sources=/etc/apt/sources.list.d/ubuntu.sources && \
+    if [[ -n "${UBUNTU_APT_MIRROR}" ]]; then \
+        awk -v mirror="${UBUNTU_APT_MIRROR}" \
+            '/^URIs: https?:\/\/(archive|security)\.ubuntu\.com\/ubuntu\/?$/ { $0 = "URIs: " mirror } { print }' \
+            "${sources}" > "${sources}.tmp" && mv "${sources}.tmp" "${sources}"; \
+    else \
+        sed -i -E 's@http://(archive|security)\.ubuntu\.com/ubuntu@https://\1.ubuntu.com/ubuntu@g' "${sources}"; \
+    fi && \
     apt-get -o APT::Update::Error-Mode=any -o Acquire::Retries=3 update && \
     apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
         build-essential \
@@ -104,21 +109,19 @@ RUN uv --no-config pip install --python "$(command -v python)" \
         --index-url https://download.pytorch.org/whl/cu130
 
 # Keep the existing cuRobo v2 gitlink. Its cu13 extra uses the already-installed
-# Torch stack and CUDA 13 runtime. Remove the submodule pointer after installation
-# so setuptools_scm does not follow a gitdir that is absent from the image.
+# Torch stack and CUDA 13 runtime. The build context excludes Git metadata.
 COPY third_party/curobo/ /workspace/RoboDojo/third_party/curobo/
 RUN cd third_party/curobo && \
     python -m pip uninstall -y nvidia-curobo curobo 2>/dev/null || true; \
     cd /workspace/RoboDojo/third_party/curobo && \
-    python -m pip install -e ".[cu13]" --no-build-isolation && \
-    rm -rf .git
+    python -m pip install -e ".[cu13]" --no-build-isolation
 
 # Fail the build on a wrong package or CUDA stack before copying source layers.
 COPY scripts/internal/verify_sim_stack.py /workspace/RoboDojo/scripts/internal/verify_sim_stack.py
 RUN python scripts/internal/verify_sim_stack.py
 
-# Copy only simulator code and the lightweight XPolicyLab client/adapters. No
-# policy environment is created and no assets, checkpoints, or results are baked.
+# The .dockerignore allowlist limits XPolicyLab to its transport, policy
+# adapters and their client-side dependencies.
 COPY env/ /workspace/RoboDojo/env/
 COPY env_cfg/ /workspace/RoboDojo/env_cfg/
 COPY task/ /workspace/RoboDojo/task/
@@ -130,6 +133,11 @@ COPY pyproject.toml README.md LICENSE /workspace/RoboDojo/
 
 RUN test -f scripts/internal/check_eval_artifacts.py && \
     test -f scripts/robodojo.sh && \
-    test -f XPolicyLab/client_server/ws/model_client.py
+    test -f XPolicyLab/client_server/ws/model_client.py && \
+    test -f XPolicyLab/policy/demo_policy/model.py && \
+    test -f XPolicyLab/policy/Pi_05/deploy.py
+
+ARG ROBODOJO_CODE_REVISION=""
+ENV ROBODOJO_CODE_REVISION=${ROBODOJO_CODE_REVISION}
 
 CMD ["bash"]

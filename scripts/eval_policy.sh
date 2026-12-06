@@ -16,6 +16,7 @@ if [[ $# -lt 12 ]]; then
 fi
 
 root_dir=""
+bench_name="RoboDojo"
 task_name=""
 env_cfg_type=""
 device_id=""
@@ -31,7 +32,7 @@ extra_args=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --root_dir|--task_name|--env_cfg_type|--device_id|--policy_name|--port|--eval_batch|--additional_info|--seed|--host|--protocol|--policy_server_url)
+    --root_dir|--bench_name|--task_name|--env_cfg_type|--device_id|--policy_name|--port|--eval_batch|--additional_info|--seed|--host|--protocol|--policy_server_url)
       if [[ $# -lt 2 || "$2" == --* ]]; then
         echo "[ERROR] Missing value for argument: $1"
         exit 1
@@ -39,6 +40,7 @@ while [[ $# -gt 0 ]]; do
 
       case "$1" in
         --root_dir)    root_dir="$2" ;;
+        --bench_name)  bench_name="$2" ;;
         --task_name)   task_name="$2" ;;
         --env_cfg_type)     env_cfg_type="$2" ;;
         --device_id)   device_id="$2" ;;
@@ -60,7 +62,12 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-for var_name in root_dir task_name env_cfg_type device_id policy_name port; do
+if [[ "${bench_name}" != "RoboDojo" ]]; then
+  echo "[ERROR] This simulator client supports RoboDojo, received ${bench_name}" >&2
+  exit 2
+fi
+
+for var_name in root_dir task_name env_cfg_type device_id policy_name; do
   if [[ -z "${!var_name}" ]]; then
     echo "[ERROR] Missing required argument: --${var_name}"
     exit 1
@@ -68,6 +75,14 @@ for var_name in root_dir task_name env_cfg_type device_id policy_name port; do
 done
 
 cd "$root_dir" || exit 1
+if [[ -n "${policy_server_url}" ]]; then
+  address="$(python3 src/eval_client/policy_address.py "${policy_server_url}")"
+  read -r host port <<< "${address}"
+elif [[ -z "${port}" ]]; then
+  echo "[ERROR] Missing required argument: --port or --policy_server_url" >&2
+  exit 1
+fi
+
 # Config file path
 cfg_file="./env_cfg/${env_cfg_type}.yml"
 if [[ ! -f "$cfg_file" ]]; then
@@ -99,9 +114,6 @@ if [[ "${protocol}" == "ws" ]]; then
 else
   echo "[INFO] policy transport = ${protocol}"
 fi
-if [[ -n "${policy_server_url}" ]]; then
-  echo "[INFO] policy_server_url = ${policy_server_url}"
-fi
 
 if [[ -n "${device_id}" ]]; then
   export CUDA_VISIBLE_DEVICES="${device_id}"
@@ -115,28 +127,18 @@ fi
 # Read render_interval / env.num_envs from yaml (fallback if missing)
 render_interval="$(python3 -c "import sys,yaml;print(yaml.safe_load(open(sys.argv[1])).get('render_interval',1))" "$sim_cfg_file")"
 num_envs="$(python3 -c "import sys,yaml;print(yaml.safe_load(open(sys.argv[1])).get('scene',{}).get('num_envs',1))" "$sim_cfg_file")"
+num_envs="${ROBODOJO_NUM_ENVS:-${num_envs}}"
 
 echo "[INFO] render_interval = ${render_interval}"
 echo "[INFO] num_envs        = ${num_envs}"
-
-extra_args=()
-
-KIT_ENABLE_EXTS=(
-  "isaacsim.replicator.behavior"
-  "isaacsim.sensors.camera"
-)
-
-KIT_ARGS=""
-for ext in "${KIT_ENABLE_EXTS[@]}"; do
-  KIT_ARGS+=" --enable ${ext}"
-done
 
 # Generated once per eval invocation. Carries the same identity through
 # os.execv inside main.py and bash-level retries below. Append $$ to
 # defuse same-second collisions when the same task/config is launched
 # in parallel.
 if [[ -z "${ROBODOJO_RUN_ID:-}" ]]; then
-  export ROBODOJO_RUN_ID="$(date +%Y-%m-%d_%H-%M-%S)_$$"
+  ROBODOJO_RUN_ID="$(date +%Y-%m-%d_%H-%M-%S)_$$"
+  export ROBODOJO_RUN_ID
 fi
 echo "[eval_policy] ROBODOJO_RUN_ID=${ROBODOJO_RUN_ID}"
 
@@ -148,8 +150,6 @@ while : ; do
     --task_name "$task_name" \
     --env_cfg_type "$env_cfg_type" \
     --num_envs "$num_envs" \
-    --enable_cameras \
-    --kit_args "$KIT_ARGS" \
     --device_id "$device_id" \
     --policy_name "$policy_name" \
     --port "$port" \
@@ -159,8 +159,7 @@ while : ; do
     --seed "$seed" \
     --host "$host" \
     --headless \
-    "${extra_args[@]}" \
-    "$@"
+    "${extra_args[@]}"
   rc=$?
   set -e
   case "$rc" in
