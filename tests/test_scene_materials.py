@@ -1,19 +1,22 @@
 """Unit tests for physics-material binding on Table and GeometryObject.
 
-Runs offline: simulator-only modules are stubbed inside each test.
+Runs offline: each test loads the module under a temporary name with simulator-only
+modules stubbed, so nothing stays in ``sys.modules`` afterwards.
 """
 
 from __future__ import annotations
 
-import importlib
+import importlib.util
+from pathlib import Path
 import sys
 import types
+from unittest.mock import patch
 
 import numpy as np
 
 
-def _install_scene_stubs(monkeypatch):
-    """Install lightweight stubs for Isaac Sim / USD modules used by Table and GeometryObject."""
+def _load_scene_module(name: str):
+    """Load ``env/scene_manager/objects/<name>.py`` with Isaac Sim / USD modules stubbed."""
     calls: dict[str, list] = {
         "bind_physics_material": [],
         "bind_visual_material": [],
@@ -112,16 +115,16 @@ def _install_scene_stubs(monkeypatch):
         "env.scene_manager.objects.rigid_body": rigid_body_mod,
         "env.scene_manager.objects.physics_utils": phys_utils_mod,
     }
-    for name, mod in stubs.items():
-        monkeypatch.setitem(sys.modules, name, mod)
-    for target in ("env.scene_manager.objects.table", "env.scene_manager.objects.geometry"):
-        monkeypatch.delitem(sys.modules, target, raising=False)
-    return calls
+    module_path = Path(__file__).parents[1] / "env/scene_manager/objects" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"{name}_under_test", module_path)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, stubs):
+        spec.loader.exec_module(module)
+    return module, calls
 
 
-def test_static_table_keeps_default_friction_and_dynamic_table_binds_material(monkeypatch):
-    calls = _install_scene_stubs(monkeypatch)
-    table_mod = importlib.import_module("env.scene_manager.objects.table")
+def test_static_table_keeps_default_friction_and_dynamic_table_binds_material():
+    table_mod, calls = _load_scene_module("table")
 
     static_table = table_mod.Table(
         prim_path="/World/envs/env_0/Table/table_0",
@@ -147,9 +150,8 @@ def test_static_table_keeps_default_friction_and_dynamic_table_binds_material(mo
     assert len(calls["rigid_body"]) == 1
 
 
-def test_geometry_object_does_not_bind_physics_material_when_collision_enabled(monkeypatch):
-    calls = _install_scene_stubs(monkeypatch)
-    geometry_mod = importlib.import_module("env.scene_manager.objects.geometry")
+def test_geometry_object_does_not_bind_physics_material_when_collision_enabled():
+    geometry_mod, calls = _load_scene_module("geometry")
 
     geom = geometry_mod.GeometryObject(
         prim_path="/World/envs/env_0/Geometry/xylophone_key_0",
