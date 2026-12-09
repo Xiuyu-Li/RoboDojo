@@ -1,19 +1,35 @@
 """Unit tests for removing RigidBodyAPI from static geometry.
 
-Runs offline: simulator-only modules are stubbed inside each test.
+Runs offline: each test loads the module under a temporary name, so nothing stays in
+``sys.modules`` afterwards. The referenced-asset test needs OpenUSD (``pip install usd-core``)
+and is skipped without it.
 """
 
 from __future__ import annotations
 
-import importlib
+import importlib.util
+from pathlib import Path
 import sys
 import types
+from unittest.mock import patch
 
 import numpy as np
+import pytest
+
+OBJECTS_DIR = Path(__file__).parents[1] / "env/scene_manager/objects"
 
 
-def _install_scene_stubs(monkeypatch):
-    """Install lightweight stubs for Isaac Sim / USD modules used by Table and GeometryObject."""
+def _load_module(name: str, stubs: dict):
+    """Load ``env/scene_manager/objects/<name>.py`` under a temporary name with ``stubs`` in ``sys.modules``."""
+    spec = importlib.util.spec_from_file_location(f"{name}_under_test", OBJECTS_DIR / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, stubs):
+        spec.loader.exec_module(module)
+    return module
+
+
+def _load_scene_module(name: str):
+    """Load a scene-object module with Isaac Sim / USD modules stubbed."""
     calls: dict[str, list] = {
         "bind_physics_material": [],
         "bind_visual_material": [],
@@ -112,16 +128,11 @@ def _install_scene_stubs(monkeypatch):
         "env.scene_manager.objects.rigid_body": rigid_body_mod,
         "env.scene_manager.objects.physics_utils": phys_utils_mod,
     }
-    for name, mod in stubs.items():
-        monkeypatch.setitem(sys.modules, name, mod)
-    for target in ("env.scene_manager.objects.table", "env.scene_manager.objects.geometry"):
-        monkeypatch.delitem(sys.modules, target, raising=False)
-    return calls
+    return _load_module(name, stubs), calls
 
 
-def test_geometry_object_removes_rigid_body_api_when_static_and_preserves_root_when_kinematic(monkeypatch):
-    calls = _install_scene_stubs(monkeypatch)
-    geometry_mod = importlib.import_module("env.scene_manager.objects.geometry")
+def test_geometry_object_removes_rigid_body_api_when_static_and_preserves_root_when_kinematic():
+    geometry_mod, calls = _load_scene_module("geometry")
 
     static_geom = geometry_mod.GeometryObject(
         prim_path="/World/envs/env_0/Geometry/bread_shelf/bread_shelf_0_5",
@@ -150,7 +161,7 @@ def test_geometry_object_removes_rigid_body_api_when_static_and_preserves_root_w
     assert calls["set_kinematic_body"] == [kinematic_geom.prim]
 
 
-def test_remove_rigid_bodies_strips_root_and_descendant_apis(monkeypatch):
+def test_remove_rigid_bodies_strips_root_and_descendant_apis():
     class FakeAttr:
         def __init__(self, log, name):
             self._log = log
@@ -200,9 +211,7 @@ def test_remove_rigid_bodies_strips_root_and_descendant_apis(monkeypatch):
     pxr_mod.UsdPhysics = types.SimpleNamespace(RigidBodyAPI=FakeRigidBodyAPI)
     pxr_mod.PhysxSchema = types.SimpleNamespace(PhysxRigidBodyAPI=FakePhysxRigidBodyAPI)
 
-    monkeypatch.setitem(sys.modules, "pxr", pxr_mod)
-    monkeypatch.delitem(sys.modules, "env.scene_manager.objects.physics_utils", raising=False)
-    phys_utils = importlib.import_module("env.scene_manager.objects.physics_utils")
+    phys_utils = _load_module("physics_utils", {"pxr": pxr_mod})
 
     # include_root=False leaves root intact and strips non-proxy descendants only.
     phys_utils.disable_nested_rigid_bodies(root)
@@ -217,3 +226,58 @@ def test_remove_rigid_bodies_strips_root_and_descendant_apis(monkeypatch):
     assert root.apis == set()
     assert root.attr_sets == [("rigidBodyEnabled", False)]
     assert root.removed == [FakeRigidBodyAPI, FakePhysxRigidBodyAPI]
+
+
+def test_remove_rigid_bodies_removes_schemas_authored_in_a_referenced_asset():
+    pytest.importorskip("pxr")
+    from pxr import Sdf, Usd, UsdPhysics
+
+    stubs = {}
+    try:
+        from pxr import PhysxSchema  # noqa: F401
+    except ImportError:
+        # usd-core has no PhysX schemas. MassAPI stands in for PhysxRigidBodyAPI:
+        # the asset below never applies it, so that branch does nothing here.
+        stubs["pxr.PhysxSchema"] = types.ModuleType("pxr.PhysxSchema")
+        stubs["pxr.PhysxSchema"].PhysxRigidBodyAPI = UsdPhysics.MassAPI
+    phys_utils = _load_module("physics_utils", stubs)
+
+    asset = Sdf.Layer.CreateAnonymous("shelf.usda")
+    asset.ImportFromString(
+        """#usda 1.0
+(
+    defaultPrim = "shelf"
+)
+
+def Xform "shelf" (
+    prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+)
+{
+    def Mesh "board" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI"]
+    )
+    {
+    }
+}
+"""
+    )
+    asset_text = asset.ExportToString()
+
+    stage = Usd.Stage.CreateInMemory()
+    roots = {}
+    for name in ("static", "kinematic"):
+        roots[name] = stage.DefinePrim(f"/World/envs/env_0/Geometry/{name}_shelf", "Xform")
+        roots[name].GetReferences().AddReference(asset.identifier)
+        assert roots[name].HasAPI(UsdPhysics.RigidBodyAPI)
+        assert roots[name].GetChild("board").HasAPI(UsdPhysics.RigidBodyAPI)
+
+    phys_utils.remove_rigid_bodies(roots["static"])
+    phys_utils.remove_rigid_bodies(roots["kinematic"], include_root=False)
+
+    assert not roots["static"].HasAPI(UsdPhysics.RigidBodyAPI)
+    assert not roots["static"].GetChild("board").HasAPI(UsdPhysics.RigidBodyAPI)
+    assert roots["static"].GetChild("board").HasAPI(UsdPhysics.CollisionAPI)
+    assert roots["kinematic"].HasAPI(UsdPhysics.RigidBodyAPI)
+    assert not roots["kinematic"].GetChild("board").HasAPI(UsdPhysics.RigidBodyAPI)
+    # The removals are local opinions on the stage; the referenced asset is unchanged.
+    assert asset.ExportToString() == asset_text
