@@ -827,12 +827,12 @@ class SceneManager:
 
         Args:
             obj: Object instance to delete
-            closing: True during full scene teardown (skip live PhysX view calls on articulations)
+            closing: True during full scene teardown: delete prims without live PhysX view calls
         """
         if isinstance(obj, ArticulationObject):
             if closing:
-                # Deleting rigid bodies during teardown invalidates the PhysX
-                # simulationView; avoid calling live tensor APIs in relocate_offscreen().
+                # Deleting physics prims during teardown invalidates the PhysX
+                # simulation view; avoid the live tensor calls in relocate_offscreen().
                 if hasattr(obj, "_link_transform_view"):
                     obj._link_transform_view = None
                 prim_path = getattr(obj, "prim_path", None) or getattr(obj, "usd_prim_path", None)
@@ -842,7 +842,8 @@ class SceneManager:
                 obj.relocate_offscreen()
             return
 
-        if self.device.type == "cuda":
+        # On CPU, destroy() makes live view calls, so teardown deletes prims as on CUDA.
+        if closing or self.device.type == "cuda":
             if isinstance(obj, GarmentObject):
                 if hasattr(obj, "usd_prim_path") and is_prim_path_valid(obj.usd_prim_path):
                     delete_prim(obj.usd_prim_path)
